@@ -45,6 +45,16 @@ fn preprocessing_that_leaves_holes() -> ColumnTransformer {
     )
 }
 
+/// The same, but the categories are ranked by survival rate instead
+/// of one-hot encoded: the target-ordered encoder's round-trip.
+fn preprocessing_target_ordered() -> ColumnTransformer {
+    ColumnTransformer::empty().with_branch("num", StandardScaler::new(), &["age", "fare"]).with_branch(
+        "cat",
+        TargetOrderedEncoder::new(),
+        &["pclass", "sex", "embarked"],
+    )
+}
+
 /// Small models that between them use every type that can be saved.
 fn fitted_pipelines(table: &Table) -> Vec<(&'static str, FittedPipeline, ModelSpec)> {
     let inputs = ["pclass", "sex", "age", "fare", "embarked"];
@@ -56,6 +66,8 @@ fn fitted_pipelines(table: &Table) -> Vec<(&'static str, FittedPipeline, ModelSp
     let fit = |model: Box<dyn AnyEstimator>, targets: &[&str]| fit_after(preprocessing(), model, targets);
     let fit_with_holes =
         |model: Box<dyn AnyEstimator>, targets: &[&str]| fit_after(preprocessing_that_leaves_holes(), model, targets);
+    let fit_target_ordered =
+        |model: Box<dyn AnyEstimator>, targets: &[&str]| fit_after(preprocessing_target_ordered(), model, targets);
     let forest = RandomForestSpec::new().n_trees(5).max_depth(Some(4)).seed(1).build().unwrap();
     let forest_two_targets = RandomForestSpec::regressor().n_trees(5).max_depth(Some(4)).seed(1).build().unwrap();
     let boosting = GradientBoostingSpec::new().n_rounds(5).max_depth(Some(3)).build().unwrap();
@@ -72,6 +84,7 @@ fn fitted_pipelines(table: &Table) -> Vec<(&'static str, FittedPipeline, ModelSp
         GradientBoostingSpec::new().n_rounds(10).max_depth(Some(3)).min_samples_leaf(5).build().unwrap();
     let linear = LinearModelSpec::new().l2_regularization(1.0).build().unwrap();
     let linear_two_targets = LinearModelSpec::regressor().build().unwrap();
+    let linear_l1 = LinearModelSpec::new().l1_regularization(5.0).build().unwrap();
 
     let named = |name, (fitted, spec)| (name, fitted, spec);
     vec![
@@ -83,8 +96,10 @@ fn fitted_pipelines(table: &Table) -> Vec<(&'static str, FittedPipeline, ModelSp
         named("boosting_two_class_targets", fit(Box::new(boosting_two_class_targets), &["survived", "sibsp"])),
         named("linear_classifier", fit(Box::new(linear), &["survived"])),
         named("linear_two_targets", fit(Box::new(linear_two_targets), &["survived", "sibsp"])),
+        named("linear_l1_classifier", fit(Box::new(linear_l1), &["survived"])),
         named("forest_missing_values", fit_with_holes(Box::new(forest.clone()), &["survived"])),
         named("boosting_missing_values", fit_with_holes(Box::new(boosting_with_holes), &["survived"])),
+        named("forest_target_ordered", fit_target_ordered(Box::new(forest), &["survived"])),
     ]
 }
 

@@ -207,7 +207,7 @@ impl Column {
     }
 
     /// The rows at the given indices, in the given order.
-    fn take(&self, indices: &[usize]) -> Column {
+    pub(crate) fn take(&self, indices: &[usize]) -> Column {
         fn pick<T: Clone>(values: &[T], indices: &[usize]) -> Vec<T> {
             indices.iter().map(|&i| values[i].clone()).collect()
         }

@@ -53,6 +53,32 @@ use std::ops::Range;
 /// assert!(found(&weighted)? > 0.3);
 /// # Ok::<(), Error>(())
 /// ```
+///
+/// With several class targets, `Balanced` balances each target by its
+/// own class counts, and a `PerClass` map applies to every target that
+/// has the named class. `PerTarget` gives each target a choice of its
+/// own, in target order:
+///
+/// ```
+/// use mlib::ndarray::Array2;
+/// use mlib::prelude::*;
+///
+/// // 300 rows, two targets: the first is 1 one row in ten, the second
+/// // is 1 half the time. Both follow the feature loosely.
+/// let x = Array2::from_shape_fn((300, 1), |(row, _)| ((row * 7) % 30) as f64);
+/// let y = Array2::from_shape_fn((300, 2), |(row, target)| {
+///     let rare = x[[row, 0]] >= 27.0;
+///     let common = x[[row, 0]] >= 15.0;
+///     if (target == 0 && rare) || (target == 1 && common) { 1.0 } else { 0.0 }
+/// });
+/// let data = EncodedData::new(x, y)?;
+///
+/// // Balance the first target; leave the second alone.
+/// let choice = ClassWeight::PerTarget(vec![ClassWeight::Balanced, ClassWeight::None]);
+/// let model = LinearModelSpec::default().class_weight(choice).build()?.fit(&data)?;
+/// assert_eq!(model.classes(), [0.0, 1.0, 0.0, 1.0]);
+/// # Ok::<(), Error>(())
+/// ```
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 #[non_exhaustive]
 pub enum ClassWeight {
@@ -61,31 +87,63 @@ pub enum ClassWeight {
     None,
     /// Every class counts the same in total: a row of a class weighs
     /// `n_rows / (n_classes × rows in that class)`, as in scikit-learn.
+    /// With several targets, each target is balanced by its own counts.
     Balanced,
     /// A weight for each named class, as (class label, weight) pairs. A
-    /// class that is not named weighs 1.
+    /// class that is not named weighs 1. With several targets the map
+    /// applies to every target that has the named class.
     PerClass(Vec<(Label, f64)>),
+    /// A choice for each target, in target order: one entry per class
+    /// target. An entry cannot itself be `PerTarget`.
+    PerTarget(Vec<ClassWeight>),
 }
 
 impl ClassWeight {
+    /// Whether this choice leaves every row counting the same.
+    fn weights_nothing(&self) -> bool {
+        match self {
+            ClassWeight::None => true,
+            ClassWeight::PerTarget(choices) => choices.iter().all(ClassWeight::weights_nothing),
+            _ => false,
+        }
+    }
+
     /// Fail if the choice cannot be used for this task: class weights
     /// are for classifiers, and a weight is a number, 0 or more.
     pub(crate) fn check(&self, task: Task) -> Result<()> {
         let invalid = |message: &str| Err(Error::InvalidSpec(message.to_string()));
-        if *self != ClassWeight::None && task == Task::Regression {
-            return invalid("class_weight is for classification; a regressor has no classes");
-        }
-        if let ClassWeight::PerClass(weights) = self {
-            if weights.iter().any(|(_, weight)| !(weight.is_finite() && *weight >= 0.0)) {
-                return invalid("every class weight must be a number, 0 or more");
+        match self {
+            ClassWeight::None => Ok(()),
+            ClassWeight::Balanced => {
+                if task == Task::Regression {
+                    return invalid("class_weight is for classification; a regressor has no classes");
+                }
+                Ok(())
             }
-            let repeated =
-                |(i, (label, _)): (usize, &(Label, f64))| weights[..i].iter().any(|(earlier, _)| earlier == label);
-            if weights.iter().enumerate().any(repeated) {
-                return invalid("class_weight names a class twice");
+            ClassWeight::PerClass(weights) => {
+                if task == Task::Regression {
+                    return invalid("class_weight is for classification; a regressor has no classes");
+                }
+                if weights.iter().any(|(_, weight)| !(weight.is_finite() && *weight >= 0.0)) {
+                    return invalid("every class weight must be a number, 0 or more");
+                }
+                let repeated =
+                    |(i, (label, _)): (usize, &(Label, f64))| weights[..i].iter().any(|(earlier, _)| earlier == label);
+                if weights.iter().enumerate().any(repeated) {
+                    return invalid("class_weight names a class twice");
+                }
+                Ok(())
+            }
+            ClassWeight::PerTarget(choices) => {
+                for choice in choices {
+                    if matches!(choice, ClassWeight::PerTarget(_)) {
+                        return invalid("a per-target class_weight cannot itself be per target");
+                    }
+                    choice.check(task)?;
+                }
+                Ok(())
             }
         }
-        Ok(())
     }
 
     /// The choice named by a parameter value: Text "none" or "balanced".
@@ -98,52 +156,135 @@ impl ClassWeight {
     }
 }
 
-/// The weight of every row during a fit: its sample weight (1 if there
-/// are none) times the weight of its class. `None` when no row is
-/// weighted at all.
+/// The weight of every row for every target, `[target][row]`: its
+/// sample weight (1 if there are none) times the weight of its class
+/// in that target. Boosting and the linear model fit each target's
+/// scores separately, so each uses its own target's weights.
+pub(crate) fn weights_per_target(class_weight: &ClassWeight, data: &EncodedData) -> Result<Vec<Vec<f64>>> {
+    let per_target = class_weights_per_target(class_weight, data)?;
+    let sample_weight = |row: usize| data.weights.as_ref().map_or(1.0, |weights| weights[row]);
+    let weights: Vec<Vec<f64>> = per_target
+        .iter()
+        .map(|class_weights| class_weights.iter().enumerate().map(|(row, &class)| sample_weight(row) * class).collect())
+        .collect();
+    let a_target_weighs_nothing = weights.iter().any(|target| !target.iter().any(|weight| *weight > 0.0));
+    if !class_weight.weights_nothing() && a_target_weighs_nothing {
+        return Err(Error::InvalidData("with these class weights no row has any weight".to_string()));
+    }
+    Ok(weights)
+}
+
+/// The weight of every row during a forest fit: its sample weight (1 if
+/// there are none) times the weight of its class in every target.
+/// `None` when no row is weighted at all.
+///
+/// A forest tree predicts every target at once, so a row has a single
+/// weight: the product of its class weights across the targets, as in
+/// scikit-learn.
 pub(crate) fn row_weights(class_weight: &ClassWeight, data: &EncodedData) -> Result<Option<Vec<f64>>> {
-    if *class_weight == ClassWeight::None {
+    if class_weight.weights_nothing() {
         return Ok(data.weights.clone());
     }
-    if data.y.ncols() != 1 {
-        return Err(Error::InvalidSpec(format!(
-            "class_weight needs exactly one class target, and there are {}",
-            data.y.ncols()
-        )));
-    }
-    let found = TrainingClasses::new(data);
-    let (labels, class_of_row) = (&found.labels, &found.index_of_row[0]);
-
-    let weight_of_class: Vec<f64> = match class_weight {
-        ClassWeight::Balanced => {
-            let mut rows_in_class = vec![0usize; labels.len()];
-            class_of_row.iter().for_each(|&class| rows_in_class[class as usize] += 1);
-            let (n_rows, n_classes) = (data.num_rows() as f64, labels.len() as f64);
-            rows_in_class.iter().map(|&rows| n_rows / (n_classes * rows as f64)).collect()
-        }
-        ClassWeight::PerClass(named) => {
-            if let Some((unknown, _)) = named.iter().find(|(label, _)| !labels.contains(label)) {
-                return Err(Error::InvalidData(format!(
-                    "class_weight names class {unknown}, which the target does not have"
-                )));
-            }
-            let weight_of =
-                |label: &Label| named.iter().find(|(named, _)| named == label).map_or(1.0, |(_, weight)| *weight);
-            labels.iter().map(weight_of).collect()
-        }
-        ClassWeight::None => unreachable!("handled above"),
-    };
-
+    let per_target = class_weights_per_target(class_weight, data)?;
     let sample_weight = |row: usize| data.weights.as_ref().map_or(1.0, |weights| weights[row]);
-    let weights: Vec<f64> = class_of_row
-        .iter()
-        .enumerate()
-        .map(|(row, &class)| sample_weight(row) * weight_of_class[class as usize])
+    let weights: Vec<f64> = (0..data.num_rows())
+        .map(|row| per_target.iter().fold(sample_weight(row), |weight, class_weights| weight * class_weights[row]))
         .collect();
     if !weights.iter().any(|weight| *weight > 0.0) {
         return Err(Error::InvalidData("with these class weights no row has any weight".to_string()));
     }
     Ok(Some(weights))
+}
+
+/// The class weight of every row for every target, before sample
+/// weights: `[target][row]`, all ones when the choice weights nothing.
+fn class_weights_per_target(class_weight: &ClassWeight, data: &EncodedData) -> Result<Vec<Vec<f64>>> {
+    let n_targets = data.y.ncols();
+    let choices = choices_per_target(class_weight, n_targets)?;
+    if class_weight.weights_nothing() {
+        return Ok(vec![vec![1.0; data.num_rows()]; n_targets]);
+    }
+    let found = TrainingClasses::new(data);
+    // A shared map names classes across all the targets; a label none
+    // of them has is probably a mistake.
+    if let ClassWeight::PerClass(named) = class_weight {
+        if let Some((unknown, _)) = named.iter().find(|(label, _)| !found.labels.contains(label)) {
+            let message = if n_targets == 1 {
+                format!("class_weight names class {unknown}, which the target does not have")
+            } else {
+                format!("class_weight names class {unknown}, which no target has")
+            };
+            return Err(Error::InvalidData(message));
+        }
+    }
+    let blocks = blocks(found.labels.len(), &found.per_target);
+    let per_target = matches!(class_weight, ClassWeight::PerTarget(_));
+    choices
+        .iter()
+        .enumerate()
+        .map(|(target, choice)| {
+            let labels = &found.labels[blocks[target].clone()];
+            let own_target = per_target.then_some(target);
+            class_weights_for(choice, labels, &found.index_of_row[target], data.num_rows(), own_target)
+        })
+        .collect()
+}
+
+/// The choice for each target: a single choice stands for every
+/// target; `PerTarget` gives one each.
+fn choices_per_target(class_weight: &ClassWeight, n_targets: usize) -> Result<Vec<&ClassWeight>> {
+    match class_weight {
+        ClassWeight::PerTarget(choices) => {
+            if choices.len() != n_targets {
+                return Err(Error::InvalidSpec(format!(
+                    "class_weight gives a choice for {} targets, and there are {}",
+                    choices.len(),
+                    n_targets
+                )));
+            }
+            if choices.iter().any(|choice| matches!(choice, ClassWeight::PerTarget(_))) {
+                return Err(Error::InvalidSpec("a per-target class_weight cannot itself be per target".to_string()));
+            }
+            Ok(choices.iter().collect())
+        }
+        _ => Ok(vec![class_weight; n_targets]),
+    }
+}
+
+/// The class weight of every row for one target, before sample
+/// weights. `own_target` is the target's number when the choice came
+/// from `PerTarget`: then a named class must be one of this target's
+/// own classes.
+fn class_weights_for(
+    choice: &ClassWeight,
+    labels: &[Label],
+    class_of_row: &[u32],
+    n_rows: usize,
+    own_target: Option<usize>,
+) -> Result<Vec<f64>> {
+    let weight_of_class: Vec<f64> = match choice {
+        ClassWeight::None => vec![1.0; labels.len()],
+        ClassWeight::Balanced => {
+            let mut rows_in_class = vec![0usize; labels.len()];
+            class_of_row.iter().for_each(|&class| rows_in_class[class as usize] += 1);
+            let (n_rows, n_classes) = (n_rows as f64, labels.len() as f64);
+            rows_in_class.iter().map(|&rows| n_rows / (n_classes * rows as f64)).collect()
+        }
+        ClassWeight::PerClass(named) => {
+            if let Some(target) = own_target {
+                if let Some((unknown, _)) = named.iter().find(|(label, _)| !labels.contains(label)) {
+                    return Err(Error::InvalidData(format!(
+                        "class_weight names class {unknown}, which target {target} does not have"
+                    )));
+                }
+            }
+            let weight_of =
+                |label: &Label| named.iter().find(|(named, _)| named == label).map_or(1.0, |(_, weight)| *weight);
+            labels.iter().map(weight_of).collect()
+        }
+        ClassWeight::PerTarget(_) => unreachable!("choices_per_target resolved every target's choice"),
+    };
+    Ok(class_of_row.iter().map(|&class| weight_of_class[class as usize]).collect())
 }
 
 /// The classes found in training data.

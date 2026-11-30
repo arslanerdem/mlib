@@ -124,6 +124,10 @@ impl Transformer for ColumnTransformer {
         self.fit_transform(table).map(|_| ())
     }
 
+    fn fit_with_targets(&mut self, table: &Table, targets: &Table) -> Result<()> {
+        self.fit_transform_with_targets(table, targets).map(|_| ())
+    }
+
     fn transform(&self, table: &Table) -> Result<Table> {
         let outputs = self
             .branches
@@ -138,6 +142,18 @@ impl Transformer for ColumnTransformer {
             .branches
             .iter_mut()
             .map(|(_, step, columns)| step.fit_transform(&branch_input(table, columns)?))
+            .collect::<Result<Vec<Table>>>()?;
+        self.join(table, outputs)
+    }
+
+    /// Each branch is fitted on its own column subset, and every
+    /// branch sees the whole target table — the rows never move, so
+    /// the targets stay aligned with each branch's rows.
+    fn fit_transform_with_targets(&mut self, table: &Table, targets: &Table) -> Result<Table> {
+        let outputs = self
+            .branches
+            .iter_mut()
+            .map(|(_, step, columns)| step.fit_transform_with_targets(&branch_input(table, columns)?, targets))
             .collect::<Result<Vec<Table>>>()?;
         self.join(table, outputs)
     }

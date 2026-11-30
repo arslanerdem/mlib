@@ -62,7 +62,7 @@
 //! - [`Table`] holds raw, typed columns with nulls. It knows nothing about models.
 //! - [`ModelSpec`] names the x and y columns; [`ModelData`] pairs it with a table.
 //! - Transformers ([`Imputer`], [`CategoricalImputer`], [`OneHotEncoder`],
-//!   [`StandardScaler`]) learn from the training table and replay the
+//!   [`TargetOrderedEncoder`], [`StandardScaler`]) learn from the training table and replay the
 //!   same steps at predict time.
 //! - A [`Pipeline`] chains transformers and a model. Fitting it gives a
 //!   [`FittedPipeline`] — a different type, so nothing unfitted can predict.
@@ -81,6 +81,7 @@ mod classes;
 mod encoded;
 mod error;
 mod forest;
+mod importance;
 mod linear;
 pub mod metrics;
 mod minimise;
@@ -106,6 +107,10 @@ pub use classes::ClassWeight;
 pub use encoded::{EncodedData, Feature};
 pub use error::{Error, Result};
 pub use forest::{FittedRandomForest, MaxFeatures, RandomForestSpec, ValidRandomForestSpec};
+pub use importance::{
+    permutation_importance, permutation_importance_pipeline, permutation_importance_pipeline_with_scorer,
+    permutation_importance_with_scorer, PermutationImportance,
+};
 pub use linear::{FittedLinearModel, LinearModelSpec, ValidLinearModelSpec};
 pub use metrics::{
     accuracy, balanced_accuracy_score, confusion_matrix, f1_macro, f1_score, f1_weighted, log_loss,
@@ -121,7 +126,7 @@ pub use persist::{load, save, SavedModel, FORMAT_VERSION};
 pub use pipeline::{FittedPipeline, Pipeline};
 pub use preprocessing::{
     CategoricalFill, CategoricalImputer, Chain, ColumnTransformer, HandleUnknown, ImputeStrategy, Imputer,
-    OneHotEncoder, Remainder, StandardScaler,
+    OneHotEncoder, Remainder, StandardScaler, TargetOrderedEncoder,
 };
 pub use spec::{ModelData, ModelSpec};
 pub use table::{Column, DataType, Schema, Table};
@@ -137,14 +142,16 @@ pub mod prelude {
     pub use crate::{
         accuracy, balanced_accuracy_score, confusion_matrix, cross_validate, cross_validate_pipeline, f1_macro,
         f1_score, f1_weighted, grid_search, grid_search_pipeline, load, log_loss, mean_absolute_error,
-        mean_squared_error, precision_score, r2_score, random_search, random_search_pipeline, recall_score,
-        roc_auc_score, root_mean_squared_error, save, scorer, train_test_split, train_test_split_shuffled,
-        AnyEstimator, CategoricalFill, CategoricalImputer, Chain, ClassWeight, Column, ColumnTransformer,
-        CrossValidationResult, DataType, EncodedData, Error, Estimator, Feature, FittedGradientBoosting,
-        FittedLinearModel, FittedPipeline, FittedRandomForest, Folds, GradientBoostingSpec, GridSearchResult,
-        GroupKFold, HandleUnknown, ImputeStrategy, Imputer, KFold, Label, LinearModelSpec, MaxFeatures, ModelData,
-        ModelSpec, Node, OneHotEncoder, ParamDistribution, ParamDistributions, ParamGrid, ParamValue, Params, Pipeline,
-        Predictor, RandomForestSpec, Remainder, SavedModel, Scorer, StandardScaler, StratifiedKFold, Table, Task,
-        TimeSeriesSplit, Transformer, Tree, ValidGradientBoostingSpec, ValidLinearModelSpec, ValidRandomForestSpec,
+        mean_squared_error, permutation_importance, permutation_importance_pipeline,
+        permutation_importance_pipeline_with_scorer, permutation_importance_with_scorer, precision_score, r2_score,
+        random_search, random_search_pipeline, recall_score, roc_auc_score, root_mean_squared_error, save, scorer,
+        train_test_split, train_test_split_shuffled, AnyEstimator, CategoricalFill, CategoricalImputer, Chain,
+        ClassWeight, Column, ColumnTransformer, CrossValidationResult, DataType, EncodedData, Error, Estimator,
+        Feature, FittedGradientBoosting, FittedLinearModel, FittedPipeline, FittedRandomForest, Folds,
+        GradientBoostingSpec, GridSearchResult, GroupKFold, HandleUnknown, ImputeStrategy, Imputer, KFold, Label,
+        LinearModelSpec, MaxFeatures, ModelData, ModelSpec, Node, OneHotEncoder, ParamDistribution, ParamDistributions,
+        ParamGrid, ParamValue, Params, PermutationImportance, Pipeline, Predictor, RandomForestSpec, Remainder,
+        SavedModel, Scorer, StandardScaler, StratifiedKFold, Table, TargetOrderedEncoder, Task, TimeSeriesSplit,
+        Transformer, Tree, ValidGradientBoostingSpec, ValidLinearModelSpec, ValidRandomForestSpec,
     };
 }

@@ -354,7 +354,7 @@ fn check_folds(folds: &[(Vec<usize>, Vec<usize>)], n_rows: usize) -> Result<()> 
 
 /// Score a fitted model on encoded test data. Higher is better. With
 /// several targets the scorer is applied to each and the results averaged.
-fn score_model(model: &dyn Predictor, test: &EncodedData, scorer: &dyn Scorer) -> Result<f64> {
+pub(crate) fn score_model(model: &dyn Predictor, test: &EncodedData, scorer: &dyn Scorer) -> Result<f64> {
     let score = if scorer.uses_probabilities() {
         let probabilities = model.predict_proba(test)?;
         let classes = model.target_classes();

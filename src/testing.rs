@@ -157,10 +157,65 @@ pub fn check_transformer<T: Transformer + Clone>(step: &T) {
     let mut fitted = step.clone();
     fitted.fit(&table).expect("fit must succeed on clean data");
     let out = fitted.transform(&table).expect("transform must succeed on the training data");
-    assert_eq!(out.num_rows(), table.num_rows(), "transform must keep every row");
-    assert_eq!(out, fitted.transform(&table).unwrap(), "transforming twice must give the same table");
 
-    let features = fitted.output_columns(&input).expect("output_columns must succeed after fit");
+    let mut in_one_step = step.clone();
+    assert_eq!(in_one_step.fit_transform(&table).unwrap(), out, "fit_transform must equal fit, then transform");
+
+    check_fitted(&mut fitted, &table, &out, &input);
+}
+
+/// Check that a step that learns from the target honours the
+/// library's behaviour contracts. Pass it unfitted. Panics with a
+/// description of the first contract it breaks.
+///
+/// The same contracts as `check_transformer`, except that the step is
+/// fitted with `fit_with_targets`, and `fit_transform_with_targets`
+/// is not required to equal `fit_with_targets` then `transform` — a
+/// supervised step may honestly encode the training rows differently
+/// (an out-of-fold encoding, for instance). It is still required to
+/// keep every row and produce the columns `output_columns` names.
+///
+/// The step is fitted on a table with a Float, an Int and a Text
+/// column, with a binary target.
+pub fn check_supervised_transformer<T: Transformer + Clone>(step: &T) {
+    let table = toy_table();
+    let targets = Table::new(vec![("target", Column::ints(&[0, 1, 0, 1, 0, 1]))]).unwrap();
+    let input: Vec<Feature> = table.schema().names().into_iter().map(Feature::numeric).collect();
+
+    assert!(step.transform(&table).is_err(), "transform must fail before fit");
+    assert!(step.output_columns(&input).is_err(), "output_columns must fail before fit");
+
+    let mut fitted = step.clone();
+    fitted.fit_with_targets(&table, &targets).expect("fit_with_targets must succeed on clean data");
+    let out = fitted.transform(&table).expect("transform must succeed on the training data");
+
+    let mut in_one_step = step.clone();
+    let out_of_fold = in_one_step
+        .fit_transform_with_targets(&table, &targets)
+        .expect("fit_transform_with_targets must succeed on clean data");
+    assert_eq!(out_of_fold.num_rows(), table.num_rows(), "fit_transform_with_targets must keep every row");
+    assert_eq!(
+        out_of_fold.schema().names(),
+        out.schema().names(),
+        "fit_transform_with_targets must produce the same columns as transform"
+    );
+
+    check_fitted(&mut fitted, &table, &out, &input);
+}
+
+/// The post-fit checks shared by `check_transformer` and
+/// `check_supervised_transformer`: `transform` keeps every row, gives
+/// the same answer each time, and does not depend on which rows it is
+/// given alongside; `output_columns` names exactly the columns
+/// `transform` produces; a clone and a saved and reloaded copy
+/// transform identically; a table without the fitted columns and an
+/// unknown parameter name both fail; a missing value gives a result
+/// or an error, never a panic.
+fn check_fitted<T: Transformer + Clone>(fitted: &mut T, table: &Table, out: &Table, input: &[Feature]) {
+    assert_eq!(out.num_rows(), table.num_rows(), "transform must keep every row");
+    assert_eq!(fitted.transform(table).unwrap(), *out, "transforming twice must give the same table");
+
+    let features = fitted.output_columns(input).expect("output_columns must succeed after fit");
     let feature_names: Vec<String> = features.iter().map(Feature::display_name).collect();
     assert_eq!(feature_names, out.schema().names(), "output_columns must name the columns transform produces");
 
@@ -168,14 +223,12 @@ pub fn check_transformer<T: Transformer + Clone>(step: &T) {
     let two_rows = fitted.transform(&table.take_rows(&[4, 1])).expect("transform must succeed on a few rows");
     assert_eq!(two_rows, out.take_rows(&[4, 1]), "a row's result must not depend on the other rows");
 
-    let mut in_one_step = step.clone();
-    assert_eq!(in_one_step.fit_transform(&table).unwrap(), out, "fit_transform must equal fit, then transform");
-    assert_eq!(fitted.clone_box().transform(&table).unwrap(), out, "a clone must transform identically");
+    assert_eq!(fitted.clone_box().transform(table).unwrap(), *out, "a clone must transform identically");
 
     let boxed: Box<dyn Transformer> = Box::new(fitted.clone());
     let saved = serde_json::to_string(&boxed).expect("a fitted step must be saveable");
     let loaded: Box<dyn Transformer> = serde_json::from_str(&saved).expect("a saved step must load");
-    assert_eq!(loaded.transform(&table).unwrap(), out, "a saved and loaded step must transform identically");
+    assert_eq!(loaded.transform(table).unwrap(), *out, "a saved and loaded step must transform identically");
 
     let other_columns = Table::new(vec![("unrelated", Column::floats(&[1.0, 2.0]))]).unwrap();
     assert!(fitted.transform(&other_columns).is_err(), "transform must fail when the fitted columns are missing");

@@ -91,6 +91,12 @@ impl BinnedFeatures {
     pub fn missing_bin(&self, feature: usize) -> Option<u8> {
         self.missing_bin[feature]
     }
+
+    /// How many bins a feature has: one per threshold, plus one, plus a
+    /// bin for its missing values when it has any.
+    pub fn n_bins(&self, feature: usize) -> usize {
+        self.thresholds[feature].len() + 1 + self.missing_bin[feature].map_or(0, |_| 1)
+    }
 }
 
 /// The increasing cut points that separate a feature's values into at

@@ -1,11 +1,12 @@
 //! `OneHotEncoder`: expand a column into one 0/1 column per category.
 
+use super::{category_indices, distinct_values};
 use crate::encoded::Feature;
 use crate::error::{Error, Result};
 use crate::table::{Column, Table};
 use crate::traits::Transformer;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::BTreeMap;
 
 /// What to do with a category at transform time that was not seen at fit.
 ///
@@ -149,49 +150,5 @@ impl Transformer for OneHotEncoder {
 
     fn clone_box(&self) -> Box<dyn Transformer> {
         Box::new(self.clone())
-    }
-}
-
-/// The distinct non-null values of a column as sorted category names
-/// (ints sort numerically). `None` for Float columns, which are not encoded.
-fn distinct_values(column: &Column) -> Option<Vec<String>> {
-    fn sorted<T: Ord + ToString>(values: impl Iterator<Item = T>) -> Vec<String> {
-        values.collect::<BTreeSet<T>>().iter().map(T::to_string).collect()
-    }
-    Some(match column {
-        Column::Float(_) => return None,
-        Column::Int(values) => sorted(values.iter().flatten()),
-        Column::Bool(values) => sorted(values.iter().flatten()),
-        Column::Text(values) => sorted(values.iter().flatten()),
-        Column::Categorical { codes, categories } => {
-            sorted(codes.iter().flatten().map(|&code| &categories[code as usize]))
-        }
-    })
-}
-
-/// For each row, the position of its value in the fitted category list.
-/// `None` for nulls and for values that are not in the list.
-fn category_indices(column: &Column, categories: &[String]) -> Vec<Option<usize>> {
-    let position: HashMap<&str, usize> =
-        categories.iter().enumerate().map(|(k, category)| (category.as_str(), k)).collect();
-    match column {
-        Column::Float(values) => vec![None; values.len()],
-        Column::Int(values) => {
-            // Compare as integers: far cheaper than formatting every row.
-            let by_value: HashMap<i64, usize> =
-                position.iter().filter_map(|(text, &k)| Some((text.parse().ok()?, k))).collect();
-            values.iter().map(|value| by_value.get(value.as_ref()?).copied()).collect()
-        }
-        Column::Bool(values) => {
-            let lookup = |value: &Option<bool>| position.get(value.as_ref()?.to_string().as_str()).copied();
-            values.iter().map(lookup).collect()
-        }
-        Column::Text(values) => values.iter().map(|value| position.get(value.as_ref()?.as_str()).copied()).collect(),
-        Column::Categorical { codes, categories: dictionary } => {
-            // Translate the dictionary once, then each row is a table lookup.
-            let translated: Vec<Option<usize>> =
-                dictionary.iter().map(|entry| position.get(entry.as_str()).copied()).collect();
-            codes.iter().map(|code| translated[(*code)? as usize]).collect()
-        }
     }
 }

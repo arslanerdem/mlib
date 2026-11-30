@@ -146,6 +146,14 @@ impl<'a> ModelData<'a> {
         self.table.select(&names).expect("ModelData::new verified these columns exist")
     }
 
+    /// The target columns as their own table, in spec order. A
+    /// pipeline hands this to its steps alongside the x table, so a
+    /// step that learns from the target can see it.
+    pub fn y_table(&self) -> Table {
+        let names: Vec<&str> = self.spec.y_columns.iter().map(String::as_str).collect();
+        self.table.select(&names).expect("ModelData::new verified these columns exist")
+    }
+
     /// All targets as a (n_samples, n_targets) matrix. Categorical targets
     /// give their dictionary code. A missing target is an error.
     pub fn y_matrix(&self) -> Result<Array2<f64>> {

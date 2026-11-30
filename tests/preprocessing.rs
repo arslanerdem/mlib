@@ -226,3 +226,17 @@ fn every_transformer_passes_the_conformance_battery() {
         ),
     );
 }
+
+#[test]
+fn supervised_transformers_pass_the_supervised_battery() {
+    use mlib::testing::check_supervised_transformer;
+    check_supervised_transformer(&TargetOrderedEncoder::new());
+    // A supervised step nested in the routers still passes: the
+    // targets reach it through Chain and ColumnTransformer.
+    check_supervised_transformer(&Chain::new(vec![Box::new(TargetOrderedEncoder::new())]));
+    check_supervised_transformer(&ColumnTransformer::empty().with_branch(
+        "cat",
+        TargetOrderedEncoder::new(),
+        &["city", "rooms"],
+    ));
+}

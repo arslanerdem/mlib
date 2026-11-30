@@ -61,11 +61,13 @@ impl Pipeline {
     }
 
     /// Fit every step on the training data, then fit the model on the
-    /// encoded result.
+    /// encoded result. The steps are fitted on the training rows, and
+    /// a step that learns from the target sees those rows' targets.
     pub fn fit(&self, data: &ModelData) -> Result<FittedPipeline> {
         let input = data.x_table();
+        let targets = data.y_table();
         let mut steps = Chain::new(self.steps.iter().map(|step| step.clone_box()).collect());
-        let encoded_table = steps.fit_transform(&input)?;
+        let encoded_table = steps.fit_transform_with_targets(&input, &targets)?;
         let features = steps.output_columns(&data.input_features())?;
 
         // A model that learns from missing values gets them as they are;

@@ -12,7 +12,7 @@ use crate::encoded::{rank_importances, EncodedData, Feature};
 use crate::error::{Error, Result};
 use crate::random::Rng;
 use crate::traits::{Estimator, Label, ParamValue, Predictor};
-use crate::tree::{self, BinnedFeatures, Targets, Task, Tree, TreeParams};
+use crate::tree::{self, BinnedFeatures, Targets, Task, Tree, TreeParams, FEW_BINS, ONE_PASS_SAMPLES, WIDE_FEATURES};
 use ndarray::Array2;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -261,6 +261,9 @@ impl Estimator for ValidRandomForestSpec {
             bootstrap: spec.bootstrap,
             features: (0..data.num_features()).collect(),
             l2: 0.0,
+            wide_features: WIDE_FEATURES,
+            few_bins: FEW_BINS,
+            one_pass_samples: ONE_PASS_SAMPLES,
             parallel: false,
         };
 

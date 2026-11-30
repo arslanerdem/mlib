@@ -4,6 +4,80 @@ What changed in each release, written for someone using the library.
 The record starts at 0.1.0; versions 0.0.1 to 0.0.3 were early
 snapshots published while the design settled.
 
+## 0.1.3 — 2026-11-28
+
+- **A target-ordered encoder for categories.** `TargetOrderedEncoder`
+  replaces each category with its rank in target rate — lowest rate
+  first — so one threshold split on the rank separates the low-rate
+  categories from the high-rate ones. For a binary target or a
+  regression target, that is the grouping a native categorical split
+  would express, without fragmenting the data across one-category-at-a
+  -time splits the way one-hot encoding does. A rare category's rate
+  is shrunk toward the overall rate (smoothing 10 by default), and a
+  category the encoder has not seen, or a missing value, encodes as
+  missing for the tree models' missing-value path.
+- **No leakage from it.** The training rows are encoded out-of-fold:
+  each row's rank comes from the other folds' targets, never its own.
+  New rows are ranked by all the training data. Cross-validation
+  encodes each fold from its training rows only, as it refits every
+  step per fold.
+- Binary classification and regression only, with one target: a
+  multi-class target is refused, since the mean of class labels is
+  meaningless. (Native categorical splits inside the trees are still
+  planned for 0.2.0.)
+- **The California housing data is now the full dataset.**
+  `tests/data/california_housing.csv` holds all 20,640 districts
+  instead of a 10,000-row sample, so the housing example and the tests
+  run on the same data the speed table quotes. The CSV in the package
+  grows from 570 KB to 1.2 MB.
+- **Boosting fits faster on wide, low-cardinality data.** Once a node
+  has at least 32 features to examine, those features average at most
+  64 bins, and the node has at least 150,000 samples, its histograms
+  are filled in one pass over the rows instead of visiting the rows
+  once per feature. On Covertype-like data the boosting fit is about
+  5% faster (up to 10% when the features are all binary); on narrow,
+  continuous, or small data nothing changes. The models are
+  identical — same splits, same predictions, same saved bytes.
+- **The linear model can drop features.** `LinearModelSpec` takes an
+  `l1_regularization` penalty alongside the existing L2 one (set
+  both for an elastic net). Where L2 only shrinks coefficients, L1
+  sets the unhelpful ones to exactly 0, so the fitted model names
+  the features it actually uses. It works for regression and
+  classification, with several targets, class weights, and sample
+  weights; with no L1 penalty the model is exactly what it was
+  before. Against scikit-learn after a `StandardScaler`:
+  `Lasso(alpha)` is `l1_regularization = alpha * n_rows`, and
+  `LogisticRegression(C, l1_ratio = 1)` is
+  `l1_regularization = 1 / C`.
+- **Permutation importance.** `permutation_importance` measures how
+  much each feature matters to a fitted model by shuffling it and
+  watching the score drop: a feature the model leans on drops the
+  score a lot, one it ignores drops it by about nothing. Through a
+  pipeline (`permutation_importance_pipeline`) the features are the
+  input columns — a one-hot encoded column is shuffled as one
+  feature, before encoding — while on encoded data each column,
+  dummies included, is shuffled on its own. Either can be scored by
+  the model's own score or by any named scorer
+  (`_with_scorer` variants). The same seed always gives the same
+  answer, and asking for more repeats keeps the earlier ones.
+- **Class weights work with several class targets.** They used to be
+  refused. Now `Balanced` balances each target by its own class
+  counts, a `PerClass` map applies to every target that has the named
+  class, and the new `ClassWeight::PerTarget` gives each target a
+  choice of its own — balance one target, weight another by hand,
+  leave a third alone. Boosting and the linear model fit each
+  target's scores with that target's weights; the forest, whose trees
+  predict every target at once, weighs a row by the product of its
+  class weights across the targets, as scikit-learn's forest does.
+  Single-target fits are unchanged, to the last bit.
+- New for your own code: `Transformer::fit_with_targets` and
+  `fit_transform_with_targets`, with defaults that ignore the targets
+  — a pipeline fits its steps that way, so a step of your own that
+  learns from the target sees it; `ModelData::y_table`;
+  `check_supervised_transformer`, the conformance battery for such a
+  step. Saved models from earlier releases load and predict as
+  before.
+
 ## 0.1.2 — 2026-11-19
 
 - **The forest and gradient boosting learn from missing values.** No

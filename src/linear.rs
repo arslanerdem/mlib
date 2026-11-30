@@ -12,10 +12,15 @@
 //! fit, so that features in different units are treated alike; the
 //! coefficients are handed back in the features' own units. With
 //! `l2_regularization`, large coefficients are penalised, which steadies
-//! the model when features are many or strongly related.
+//! the model when features are many or strongly related. With
+//! `l1_regularization`, coefficients are penalised by their size, which
+//! can set them to exactly zero: features that add little drop out of
+//! the model. The two penalties together make an elastic net.
 //!
 //! Least squares is solved exactly. Logistic regression has no formula
-//! for its answer and is found step by step (see `minimise.rs`).
+//! for its answer and is found step by step (see `minimise.rs`), and
+//! neither does least squares with an L1 penalty: that one is solved one
+//! coefficient at a time.
 //!
 //! The types follow the other models: [`LinearModelSpec`] → `build()` →
 //! [`ValidLinearModelSpec`] → `fit()` → [`FittedLinearModel`].
@@ -23,7 +28,7 @@
 use crate::classes::{self, ClassWeight};
 use crate::encoded::{EncodedData, Feature};
 use crate::error::{Error, Result};
-use crate::minimise::minimise;
+use crate::minimise::{minimise, minimise_with_l1};
 use crate::scores::{self, by_row, class_probabilities, probabilities, starting_score, Wanted};
 use crate::traits::{Estimator, Label, ParamValue, Predictor};
 use crate::tree::{self, Task};
@@ -43,8 +48,13 @@ use serde::{Deserialize, Serialize};
 /// let regressor = LinearModelSpec::regressor().build()?;
 /// assert_eq!(regressor.spec().task, Task::Regression);
 ///
+/// // An L1 penalty drops features by setting their coefficients to zero.
+/// let sparse = LinearModelSpec::regressor().l1_regularization(10.0).build()?;
+/// assert_eq!(sparse.spec().l1_regularization, 10.0);
+///
 /// // A setting that makes no sense is caught here, not during the fit.
 /// assert!(LinearModelSpec::default().l2_regularization(-1.0).build().is_err());
+/// assert!(LinearModelSpec::default().l1_regularization(-1.0).build().is_err());
 /// # Ok::<(), Error>(())
 /// ```
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -57,12 +67,23 @@ pub struct LinearModelSpec {
     /// features) is added to the total error. The intercept is never
     /// penalised. Default 0 (none).
     pub l2_regularization: f64,
-    /// Classification only: the most steps the search for the
-    /// coefficients may take. Default 200.
+    /// The penalty on the size of the coefficients, 0 or more: this
+    /// number times the sum of the absolute coefficients (of the
+    /// standardised features) is added to the total error. Unlike the
+    /// squared penalty, it can set a coefficient to exactly zero, so a
+    /// feature that adds little drops out of the model. The intercept is
+    /// never penalised. Default 0 (none).
+    #[serde(default)]
+    pub l1_regularization: f64,
+    /// The most steps the search for the coefficients may take:
+    /// classification, and regression with an L1 penalty. (Plain
+    /// regression is solved exactly and ignores this.) Default 200.
     pub max_iterations: usize,
-    /// Classification only: the search stops when a small change in any
-    /// coefficient would change the average loss per row by less than
-    /// this much per unit of change. Default 1e-5.
+    /// The search stops when a small change in any coefficient would
+    /// change the average loss per row by less than this much per unit
+    /// of change — for a coefficient the L1 penalty holds at zero, when
+    /// the pull towards moving it is weaker than the penalty. Smaller is
+    /// more exact and slower. Default 1e-5.
     pub tolerance: f64,
     /// Classification only: how much the rows of each class count.
     /// Default `ClassWeight::None` (all the same).
@@ -75,6 +96,7 @@ impl Default for LinearModelSpec {
         LinearModelSpec {
             task: Task::Classification,
             l2_regularization: 0.0,
+            l1_regularization: 0.0,
             max_iterations: 200,
             tolerance: 1e-5,
             class_weight: ClassWeight::None,
@@ -105,14 +127,22 @@ impl LinearModelSpec {
         self
     }
 
-    /// Classification only: the most steps the search may take.
+    /// The penalty on the size of the coefficients, 0 or more. Large
+    /// enough, it sets coefficients to exactly zero.
+    pub fn l1_regularization(mut self, l1: f64) -> LinearModelSpec {
+        self.l1_regularization = l1;
+        self
+    }
+
+    /// The most steps the search may take (classification, and
+    /// regression with an L1 penalty).
     pub fn max_iterations(mut self, n: usize) -> LinearModelSpec {
         self.max_iterations = n;
         self
     }
 
-    /// Classification only: how flat the loss must be for the search to
-    /// stop. Smaller is more exact and slower.
+    /// How flat the loss must be for the search to stop. Smaller is more
+    /// exact and slower.
     pub fn tolerance(mut self, tolerance: f64) -> LinearModelSpec {
         self.tolerance = tolerance;
         self
@@ -132,6 +162,9 @@ impl LinearModelSpec {
         self.class_weight.check(self.task)?;
         if !(self.l2_regularization >= 0.0 && self.l2_regularization.is_finite()) {
             return invalid("l2_regularization must be 0 or more");
+        }
+        if !(self.l1_regularization >= 0.0 && self.l1_regularization.is_finite()) {
+            return invalid("l1_regularization must be 0 or more");
         }
         if self.max_iterations == 0 {
             return invalid("max_iterations must be at least 1");
@@ -183,23 +216,28 @@ impl Estimator for ValidLinearModelSpec {
     fn fit(&self, data: &EncodedData) -> Result<FittedLinearModel> {
         let spec = &self.spec;
         tree::check_training_data(data, false)?;
-        let weights = classes::row_weights(&spec.class_weight, data)?.unwrap_or_else(|| vec![1.0; data.num_rows()]);
+        // Each target's scores are fitted with that target's own weights.
+        let weights = classes::weights_per_target(&spec.class_weight, data)?;
         let Wanted { values: wanted, groups, classes, classes_per_target } = Wanted::new(spec.task, data)?;
         // The features' scale describes the data, so it is measured with
         // the sample weights alone; class weights say what a mistake
         // costs, and only enter the fit. (This is also what scikit-learn
         // does with a `StandardScaler` before a weighted model.)
-        let features = match &spec.class_weight {
-            ClassWeight::None => Standardised::new(&data.x, &weights),
-            _ => Standardised::new(&data.x, &data.weights.clone().unwrap_or_else(|| vec![1.0; data.num_rows()])),
-        };
+        let sample_weights = data.weights.clone().unwrap_or_else(|| vec![1.0; data.num_rows()]);
+        let features = Standardised::new(&data.x, &sample_weights);
 
         let fit = match spec.task {
-            Task::Regression => least_squares(&features, &wanted, &weights, spec.l2_regularization),
+            // Without an L1 penalty, least squares is solved exactly;
+            // with one, it is solved one coefficient at a time. A
+            // regressor has no class weights, so it uses the sample
+            // weights alone.
+            Task::Regression if spec.l1_regularization > 0.0 => elastic_net(&features, &wanted, &sample_weights, spec),
+            Task::Regression => least_squares(&features, &wanted, &sample_weights, spec.l2_regularization),
             // Each class target is a separate problem with its own scores.
             Task::Classification => {
-                let fits =
-                    groups.iter().map(|group| logistic_regression(&features, &wanted[group.clone()], &weights, spec));
+                let fits = groups.iter().enumerate().map(|(target, group)| {
+                    logistic_regression(&features, &wanted[group.clone()], &weights[target], spec)
+                });
                 Fit::side_by_side(fits)
             }
         };
@@ -228,17 +266,19 @@ impl Estimator for ValidLinearModelSpec {
         })
     }
 
-    /// Parameters: `l2_regularization`, `tolerance` (Float);
-    /// `max_iterations` (Int); `class_weight` (Text "none" / "balanced").
+    /// Parameters: `l1_regularization`, `l2_regularization`, `tolerance`
+    /// (Float); `max_iterations` (Int); `class_weight` (Text "none" /
+    /// "balanced").
     fn set_param(&mut self, name: &str, value: &ParamValue) -> Result<()> {
         let invalid = || Error::InvalidSpec(format!("invalid value for {name}: {value:?}"));
         let mut spec = self.spec.clone();
         match (name, value) {
+            ("l1_regularization", ParamValue::Float(l1)) => spec.l1_regularization = *l1,
             ("l2_regularization", ParamValue::Float(l2)) => spec.l2_regularization = *l2,
             ("tolerance", ParamValue::Float(tolerance)) => spec.tolerance = *tolerance,
             ("max_iterations", ParamValue::Int(n)) if *n >= 0 => spec.max_iterations = *n as usize,
             ("class_weight", value) => spec.class_weight = ClassWeight::from_param(value)?,
-            ("l2_regularization" | "tolerance" | "max_iterations", _) => return Err(invalid()),
+            ("l1_regularization" | "l2_regularization" | "tolerance" | "max_iterations", _) => return Err(invalid()),
             _ => return Err(Error::InvalidSpec(format!("unknown parameter: {name}"))),
         }
         *self = spec.build()?;
@@ -348,6 +388,107 @@ fn least_squares(features: &Standardised, wanted: &[Vec<f64>], weights: &[f64], 
     Fit { coefficients, intercepts, n_iterations: 0, converged: true }
 }
 
+/// Least squares with an L1 penalty (an elastic net when both penalties
+/// are on), solved one coefficient at a time.
+///
+/// The L1 penalty has a corner at zero, so there is no formula for the
+/// answer as there is for plain least squares. But with every other
+/// coefficient held fixed, one coefficient's best value has a simple
+/// form: take what least squares would give it given the others, then
+/// pull it towards zero by the penalty — landing on exactly zero when
+/// the penalty's pull is stronger than the feature's pull on the target.
+/// Cycling through the features, each time with the others' latest
+/// values, settles on the answer (coordinate descent). The features are
+/// visited in their given order, so the result is the same on any number
+/// of cores.
+///
+/// Everything the cycle needs is in the *Gram matrix* `ZᵀWZ` — how
+/// strongly each pair of features moves together — and `ZᵀWy`, so those
+/// are built once, as in [`least_squares`]. The cycle stops when no
+/// coefficient's optimality condition is off by more than `tolerance`
+/// times the total weight — the same flatness test as the logistic
+/// search, in average-loss-per-row units — or after `max_iterations`
+/// sweeps. As in plain least squares, the intercept is the weighted mean
+/// of the target: the standardised features average to zero, so it does
+/// not depend on the coefficients.
+fn elastic_net(features: &Standardised, wanted: &[Vec<f64>], weights: &[f64], spec: &LinearModelSpec) -> Fit {
+    let (l1, l2) = (spec.l1_regularization, spec.l2_regularization);
+    let n_features = features.columns.len();
+    let total_weight: f64 = weights.iter().sum();
+    let weighted: Vec<Vec<f64>> = features
+        .columns
+        .par_iter()
+        .map(|column| column.iter().zip(weights).map(|(z, weight)| z * weight).collect())
+        .collect();
+
+    // The Gram matrix: the lower triangle as in least_squares, mirrored.
+    let lower: Vec<Vec<f64>> = (0..n_features)
+        .into_par_iter()
+        .map(|i| (0..=i).map(|j| dot(&weighted[i], &features.columns[j])).collect())
+        .collect();
+    let gram: Vec<Vec<f64>> = (0..n_features)
+        .map(|i| (0..n_features).map(|j| if j <= i { lower[i][j] } else { lower[j][i] }).collect())
+        .collect();
+
+    let (mut coefficients, mut intercepts) = (Vec::new(), Vec::new());
+    let (mut n_iterations, mut converged) = (0, true);
+    for target in wanted {
+        let right: Vec<f64> = weighted.par_iter().map(|column| dot(column, target)).collect();
+        let mut b = vec![0.0; n_features];
+        let mut gram_b = vec![0.0; n_features];
+        let (mut sweeps, mut done) = (0, false);
+        for sweep in 1..=spec.max_iterations {
+            sweeps = sweep;
+            for j in 0..n_features {
+                // What feature j alone would add, given the others.
+                let rho = right[j] - gram_b[j] + gram[j][j] * b[j];
+                let denom = gram[j][j] + l2;
+                let new = if denom > 0.0 { soft_threshold(rho, l1) / denom } else { 0.0 };
+                let change = new - b[j];
+                if change != 0.0 {
+                    for i in 0..n_features {
+                        gram_b[i] += change * gram[i][j];
+                    }
+                    b[j] = new;
+                }
+            }
+            // How far each coefficient is from satisfying its optimality
+            // condition: the gradient of the smooth part, plus the
+            // penalty's pull for a coefficient away from zero.
+            let violation = (0..n_features)
+                .map(|j| {
+                    let gradient = gram_b[j] - right[j] + l2 * b[j];
+                    if b[j] != 0.0 {
+                        (gradient + l1 * b[j].signum()).abs()
+                    } else {
+                        (gradient.abs() - l1).max(0.0)
+                    }
+                })
+                .fold(0.0, f64::max);
+            if violation <= spec.tolerance * total_weight {
+                done = true;
+                break;
+            }
+        }
+        coefficients.push(b);
+        intercepts.push(dot(weights, target) / total_weight);
+        n_iterations = n_iterations.max(sweeps);
+        converged &= done;
+    }
+    Fit { coefficients, intercepts, n_iterations, converged }
+}
+
+/// Pull a value towards zero by `amount`, stopping at zero.
+fn soft_threshold(value: f64, amount: f64) -> f64 {
+    if value > amount {
+        value - amount
+    } else if value < -amount {
+        value + amount
+    } else {
+        0.0
+    }
+}
+
 /// Factorise a symmetric matrix `A` (given as its lower triangle, row by
 /// row) into `L·Lᵀ`, where `L` is lower-triangular. Solving `A b = r`
 /// then takes two easy passes (see [`solve`]).
@@ -447,7 +588,18 @@ fn logistic_regression(features: &Standardised, wanted: &[Vec<f64>], weights: &[
         (loss, gradient)
     };
 
-    let minimum = minimise(start, spec.tolerance, spec.max_iterations, loss_and_gradient);
+    // Without an L1 penalty the loss is smooth and L-BFGS finds its
+    // lowest point; with one, the penalty's corner at zero needs the
+    // proximal search instead. The intercepts (the last parameter of
+    // each score) are never penalised.
+    let minimum = if spec.l1_regularization > 0.0 {
+        let per_parameter: Vec<f64> = (0..n_scores * per_score)
+            .map(|i| if i % per_score == n_features { 0.0 } else { spec.l1_regularization / total_weight })
+            .collect();
+        minimise_with_l1(start, spec.tolerance, spec.max_iterations, &per_parameter, loss_and_gradient)
+    } else {
+        minimise(start, spec.tolerance, spec.max_iterations, loss_and_gradient)
+    };
     let of_score = |s: usize| &minimum.point[s * per_score..][..per_score];
     Fit {
         coefficients: (0..n_scores).map(|s| of_score(s)[..n_features].to_vec()).collect(),
@@ -581,16 +733,17 @@ impl FittedLinearModel {
         self.n_features
     }
 
-    /// How many steps the search for a classifier's coefficients took
-    /// (the most of any target, when there are several). 0 for
-    /// regression, which is solved in one go.
+    /// How many steps the search for the coefficients took (the most of
+    /// any target, when there are several). 0 for regression without an
+    /// L1 penalty, which is solved in one go.
     pub fn n_iterations(&self) -> usize {
         self.n_iterations
     }
 
     /// Whether the search finished before `max_iterations` ran out. If
     /// not, the model is usable but more iterations (or some
-    /// `l2_regularization`) would improve it. Always true for regression.
+    /// regularisation) would improve it. Always true for regression
+    /// without an L1 penalty.
     pub fn converged(&self) -> bool {
         self.converged
     }

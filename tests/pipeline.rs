@@ -181,7 +181,7 @@ fn splitters_cover_every_row_exactly_once() {
 #[test]
 fn a_pipeline_predicts_two_targets_together() {
     // Predict a district's median income and house value from everything
-    // else. scikit-learn's forest scores a mean R² of 0.75 on this.
+    // else. scikit-learn's forest scores a mean R² of 0.78 on this.
     let table = Table::from_csv("tests/data/california_housing.csv").unwrap();
     let inputs = ["house_age", "avg_rooms", "avg_bedrooms", "population", "avg_occupancy", "latitude", "longitude"];
     let spec = ModelSpec::new(&inputs, &["median_income", "median_house_value"]);

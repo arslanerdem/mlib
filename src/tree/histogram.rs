@@ -306,6 +306,46 @@ impl Histogram {
         }
     }
 
+    /// Fill several histograms in one pass over the samples: every
+    /// sample is visited once and added to each histogram in turn,
+    /// instead of visiting the samples once per feature. Each pair is
+    /// one feature's histogram and its bin codes, in the same order.
+    /// Every histogram must be empty (see [`Histogram::clear`]).
+    ///
+    /// The result is the same as filling each histogram with
+    /// [`Histogram::fill`]: within one histogram, the samples are added
+    /// in the same order either way, so the sums come out identical.
+    pub fn fill_many(features: &mut [(&mut Histogram, &[u8])], samples: &[Sample], targets: &Targets) {
+        match targets {
+            Targets::Classes { .. } => {
+                Self::accumulate_many(features, samples, |sample, sums| sums[sample.target as usize] += sample.weight)
+            }
+            Targets::Values { n_targets: 1, .. } => {
+                Self::accumulate_many(features, samples, |sample, sums| sums[0] += sample.weight * sample.target)
+            }
+            _ => Self::accumulate_many(features, samples, |sample, sums| targets.add_to(sample, sums)),
+        }
+    }
+
+    /// `add_target(sample, sums)` adds a sample's weighted target to a bin's sums.
+    #[inline(always)]
+    fn accumulate_many(
+        features: &mut [(&mut Histogram, &[u8])],
+        samples: &[Sample],
+        add_target: impl Fn(&Sample, &mut [f64]),
+    ) {
+        for sample in samples {
+            for (histogram, bins) in features.iter_mut() {
+                let bin = bins[sample.row as usize] as usize;
+                histogram.occupied[bin / 64] |= 1 << (bin % 64);
+                let cell = &mut histogram.cells[bin * histogram.stride..][..histogram.stride];
+                cell[0] += sample.count as f64;
+                cell[1] += sample.weight;
+                add_target(sample, &mut cell[2..]);
+            }
+        }
+    }
+
     /// Take another histogram's samples out of this one. `part` must hold
     /// a subset of this histogram's samples — as a child node's samples
     /// are a subset of its parent's. What remains is the histogram of the
@@ -457,5 +497,99 @@ impl Histogram {
             self.cells[bin * self.stride..][..self.stride].fill(0.0);
         }
         self.occupied = [0; MAX_BINS / 64];
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::random::Rng;
+
+    /// One feature's bin code for every row, drawn at random.
+    fn random_bins(n_features: usize, n_rows: usize, rng: &mut Rng) -> Vec<Vec<u8>> {
+        (0..n_features).map(|_| (0..n_rows).map(|_| rng.below(MAX_BINS) as u8).collect()).collect()
+    }
+
+    /// Most rows, in increasing order, with a random count and weight.
+    /// `target_of` gives each row's target, as the targets kind needs it.
+    fn random_samples(n_rows: usize, rng: &mut Rng, target_of: impl Fn(usize) -> f64) -> Vec<Sample> {
+        let mut samples = Vec::new();
+        for row in 0..n_rows {
+            if !rng.chance(0.8) {
+                continue;
+            }
+            samples.push(Sample {
+                weight: 0.5 + rng.next_u64() as f64 / u64::MAX as f64,
+                target: target_of(row),
+                row: row as u32,
+                count: rng.below(3) as u32 + 1,
+            });
+        }
+        samples
+    }
+
+    /// Fill the same histograms both ways and check every cell agrees.
+    fn check_fill_many(n_features: usize, targets: &Targets, samples: &[Sample], seed: u64) {
+        let mut rng = Rng::new(seed, 0);
+        let n_rows = samples.iter().map(|sample| sample.row as usize + 1).max().unwrap_or(0);
+        let bins = random_bins(n_features, n_rows, &mut rng);
+
+        let mut per_feature: Vec<Histogram> = (0..n_features).map(|_| Histogram::new(targets.n_channels())).collect();
+        for (histogram, bins) in per_feature.iter_mut().zip(&bins) {
+            histogram.fill(bins, samples, targets);
+        }
+
+        let mut one_pass: Vec<Histogram> = (0..n_features).map(|_| Histogram::new(targets.n_channels())).collect();
+        let mut pairs: Vec<(&mut Histogram, &[u8])> =
+            one_pass.iter_mut().zip(&bins).map(|(histogram, bins)| (histogram, bins.as_slice())).collect();
+        Histogram::fill_many(&mut pairs, samples, targets);
+
+        for (per_feature, one_pass) in per_feature.iter().zip(&one_pass) {
+            assert_eq!(per_feature.cells, one_pass.cells, "every bin's totals must agree");
+            assert_eq!(per_feature.occupied, one_pass.occupied, "the occupied bins must agree");
+        }
+    }
+
+    #[test]
+    fn one_pass_fill_matches_per_feature_fill() {
+        let mut rng = Rng::new(7, 0);
+        let n_rows = 500;
+
+        // One class target.
+        let class_of_row: Vec<u32> = (0..n_rows).map(|_| rng.below(3) as u32).collect();
+        let targets = Targets::Classes { class_of_row: class_of_row.clone(), n_classes: 3 };
+        let samples = random_samples(n_rows, &mut rng, |row| class_of_row[row] as f64);
+        check_fill_many(3, &targets, &samples, 1);
+        check_fill_many(60, &targets, &samples, 2);
+
+        // One regression target.
+        let values: Vec<f64> = (0..n_rows).map(|_| rng.next_u64() as f64 / u64::MAX as f64 * 10.0 - 5.0).collect();
+        let targets = Targets::single(values.clone());
+        let samples = random_samples(n_rows, &mut rng, |row| values[row]);
+        check_fill_many(3, &targets, &samples, 3);
+        check_fill_many(60, &targets, &samples, 4);
+
+        // Several class targets.
+        let index_of_row: Vec<Vec<u32>> =
+            [3, 4].iter().map(|&n_classes| (0..n_rows).map(|_| rng.below(n_classes) as u32).collect()).collect();
+        let targets = Targets::classes(index_of_row, &[3, 4]);
+        let samples = random_samples(n_rows, &mut rng, |_| 0.0);
+        check_fill_many(3, &targets, &samples, 5);
+        check_fill_many(60, &targets, &samples, 6);
+
+        // Several regression targets.
+        let y = Array2::from_shape_fn((n_rows, 2), |_| rng.next_u64() as f64 / u64::MAX as f64 * 10.0 - 5.0);
+        let targets = Targets::values(&y);
+        let samples = random_samples(n_rows, &mut rng, |_| 0.0);
+        check_fill_many(3, &targets, &samples, 7);
+        check_fill_many(60, &targets, &samples, 8);
+    }
+
+    #[test]
+    fn one_pass_fill_with_no_features_is_a_no_op() {
+        let targets = Targets::single(vec![1.0, 2.0]);
+        let samples = vec![Sample { weight: 1.0, target: 1.0, row: 0, count: 1 }];
+        let mut features: Vec<(&mut Histogram, &[u8])> = Vec::new();
+        Histogram::fill_many(&mut features, &samples, &targets);
     }
 }

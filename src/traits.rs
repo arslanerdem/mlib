@@ -333,12 +333,38 @@ pub trait Transformer: Debug {
     /// Learn whatever the step needs from the training table.
     fn fit(&mut self, table: &Table) -> Result<()>;
 
+    /// Learn from the training table and its targets. Steps that do
+    /// not need the target — most of them — ignore it and fit as
+    /// usual, which is what this default does. A step that learns
+    /// from the target (a target-ordered encoder, say) overrides it.
+    /// A pipeline always fits its steps this way, so a supervised
+    /// step sees the targets; fitting one on its own needs this
+    /// method, since plain `fit` has no target to learn from.
+    ///
+    /// `targets` holds the target columns as a table, in spec order,
+    /// one row per row of `table`.
+    fn fit_with_targets(&mut self, table: &Table, targets: &Table) -> Result<()> {
+        let _ = targets;
+        self.fit(table)
+    }
+
     /// Apply what was learned to a table. `Err(NotFitted)` before `fit`.
     fn transform(&self, table: &Table) -> Result<Table>;
 
     /// `fit`, then `transform`, on the same table.
     fn fit_transform(&mut self, table: &Table) -> Result<Table> {
         self.fit(table)?;
+        self.transform(table)
+    }
+
+    /// `fit_with_targets`, then `transform`, on the same table. A
+    /// supervised step may override this: the values it produces for
+    /// the training rows can honestly differ from what `transform`
+    /// gives for those rows — an out-of-fold encoding, for instance,
+    /// is computed without each row's own target, while `transform`
+    /// uses everything that was fitted.
+    fn fit_transform_with_targets(&mut self, table: &Table, targets: &Table) -> Result<Table> {
+        self.fit_with_targets(table, targets)?;
         self.transform(table)
     }
 

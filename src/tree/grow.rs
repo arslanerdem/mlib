@@ -23,9 +23,34 @@ pub(crate) struct TreeParams {
     pub features: Vec<usize>,
     /// L2 regularisation (see `histogram.rs`); 0 for none.
     pub l2: f64,
+    /// From this many features still to examine, a node's histograms
+    /// are filled in one pass over the rows (see
+    /// `Histogram::fill_many`). Always `WIDE_FEATURES` in production;
+    /// tests set it to 0 or `usize::MAX` to force one way or the other.
+    pub wide_features: usize,
+    /// The one pass is taken only when the features still to examine
+    /// average at most this many bins. Always `FEW_BINS` in production;
+    /// tests set it to 0 or `usize::MAX` to force one way or the other.
+    pub few_bins: usize,
+    /// The one pass is taken only for a node with at least this many
+    /// samples. Always `ONE_PASS_SAMPLES` in production; tests set it
+    /// to 0 or `usize::MAX` to force one way or the other.
+    pub one_pass_samples: usize,
     /// Whether the tree may spread its own work over the cores. Turn it
     /// off when many trees are grown at the same time.
     pub parallel: bool,
+}
+
+impl TreeParams {
+    /// Whether a node with this many features still to examine, this
+    /// many bins per feature on average, and this many samples fills
+    /// its histograms in one pass over the rows. The one pass only pays
+    /// when the node is big, the feature set is wide, and the features
+    /// are mostly low-cardinality; see `mlib-docs/implementation-notes.md`
+    /// §4i for the measurements behind the thresholds.
+    fn one_pass_for(&self, n_candidates: usize, mean_bins: usize, n_samples: usize) -> bool {
+        n_candidates >= self.wide_features && mean_bins <= self.few_bins && n_samples >= self.one_pass_samples
+    }
 }
 
 /// Grow one tree. Returns the tree and each feature's gain: the total
@@ -58,6 +83,31 @@ const PARALLEL_PARTITION: usize = 50_000;
 /// its children can reuse them (see `TreeBuilder::child_histograms`).
 /// Below this, filling a fresh histogram is cheaper than keeping one.
 const KEEP_HISTOGRAMS: usize = 1024;
+
+/// A node with at least this many features still to examine fills its
+/// histograms in one pass over the rows instead of one feature at a
+/// time (see `Histogram::fill_many`) — provided its features average
+/// at most `FEW_BINS` bins and it has at least `ONE_PASS_SAMPLES`
+/// samples. Measured on this machine; see
+/// `mlib-docs/implementation-notes.md` §4i.
+pub(crate) const WIDE_FEATURES: usize = 32;
+
+/// The most bins per feature, on average over the features still to
+/// examine, for which the one pass is taken. Above this the histograms
+/// are wide enough that filling them together spills out of the
+/// fastest cache. Measured on this machine; see §4i.
+pub(crate) const FEW_BINS: usize = 64;
+
+/// The fewest samples a node needs for the one pass to be taken.
+/// Below this, one pass over the rows saves too little to cover the
+/// extra bookkeeping. Measured on this machine; see §4i.
+pub(crate) const ONE_PASS_SAMPLES: usize = 150_000;
+
+/// The most features one thread fills at once in the one-pass fill:
+/// four single-channel histograms (24 KiB) fit in the fastest cache
+/// with room for the samples and the bin codes. More chunks than
+/// threads is fine; rayon balances them.
+const ONE_PASS_CHUNK: usize = 4;
 
 /// A node waiting to be built: it owns `samples[start..end]`.
 struct PendingNode {
@@ -240,10 +290,31 @@ impl<'a> TreeBuilder<'a> {
     }
 
     /// Fill one histogram per feature the node could still split on.
+    /// A big node with many mostly low-cardinality features fills them
+    /// all in one pass over the rows; anything else fills each one on
+    /// its own. Either way the histograms come out the same; only the
+    /// speed differs.
     fn fill_histograms(&self, histograms: &mut [Histogram], node: &PendingNode) {
         let samples = &self.samples[node.start..node.end];
         let mut is_candidate = vec![false; histograms.len()];
         self.feature_order[node.n_constant..].iter().for_each(|&feature| is_candidate[feature] = true);
+        let candidates = &self.feature_order[node.n_constant..];
+        let n_candidates = candidates.len();
+        // The mean rounds down, by less than one bin; immaterial next
+        // to the threshold. With no candidates there is nothing to
+        // fill, and the mean is never used.
+        let total_bins: usize = candidates.iter().map(|&feature| self.binned.n_bins(feature)).sum();
+        let mean_bins = total_bins.checked_div(n_candidates).unwrap_or(0);
+        if self.params.one_pass_for(n_candidates, mean_bins, samples.len()) {
+            self.fill_histograms_one_pass(histograms, &is_candidate, samples);
+        } else {
+            self.fill_histograms_per_feature(histograms, &is_candidate, samples);
+        }
+    }
+
+    /// Fill each candidate's histogram on its own, in parallel when
+    /// there is enough work.
+    fn fill_histograms_per_feature(&self, histograms: &mut [Histogram], is_candidate: &[bool], samples: &[Sample]) {
         let fill = |(feature, histogram): (usize, &mut Histogram)| {
             if is_candidate[feature] {
                 histogram.fill(self.binned.bins(feature), samples, self.targets);
@@ -253,6 +324,28 @@ impl<'a> TreeBuilder<'a> {
             histograms.par_iter_mut().enumerate().for_each(fill);
         } else {
             histograms.iter_mut().enumerate().for_each(fill);
+        }
+    }
+
+    /// Fill all the candidates' histograms in one pass over the rows.
+    /// In parallel, the features are split into one chunk per thread,
+    /// so each thread makes its own pass over the rows for its own
+    /// features — and every histogram is still filled by one thread, in
+    /// row order, so the result is the same on any number of cores.
+    fn fill_histograms_one_pass(&self, histograms: &mut [Histogram], is_candidate: &[bool], samples: &[Sample]) {
+        let mut features: Vec<(&mut Histogram, &[u8])> = histograms
+            .iter_mut()
+            .enumerate()
+            .filter(|(feature, _)| is_candidate[*feature])
+            .map(|(feature, histogram)| (histogram, self.binned.bins(feature)))
+            .collect();
+        if self.params.parallel && samples.len() * features.len() >= PARALLEL_WORK {
+            let per_thread = features.len().div_ceil(rayon::current_num_threads()).min(ONE_PASS_CHUNK);
+            features
+                .par_chunks_mut(per_thread)
+                .for_each(|features| Histogram::fill_many(features, samples, self.targets));
+        } else {
+            Histogram::fill_many(&mut features, samples, self.targets);
         }
     }
 
@@ -511,5 +604,104 @@ impl<'a> TreeBuilder<'a> {
         jobs.into_par_iter().for_each(|(chunk, left, right)| move_apart(chunk, left, right));
         samples.par_chunks_mut(chunk).zip(scratch.par_chunks(chunk)).for_each(|(to, from)| to.copy_from_slice(from));
         n_left
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ndarray::Array2;
+
+    /// Random data: the target is a curve in the first five features,
+    /// the rest are noise. `missing` blanks one value in ten.
+    fn test_data(n_rows: usize, n_features: usize, missing: bool) -> (Array2<f64>, Array2<f64>) {
+        let mut rng = Rng::new(3, 0);
+        let mut uniform = move || rng.next_u64() as f64 / u64::MAX as f64;
+        let mut x = Array2::from_shape_fn((n_rows, n_features), |_| uniform() + uniform() + uniform() - 1.5);
+        let signal =
+            |x: &Array2<f64>, i: usize| x[[i, 0]] * x[[i, 1]] + x[[i, 2]].sin() + (x[[i, 3]] - x[[i, 4]]).abs() - 0.6;
+        let y = Array2::from_shape_fn((n_rows, 1), |(i, _)| signal(&x, i));
+        if missing {
+            x.mapv_inplace(|value| if uniform() < 0.1 { f64::NAN } else { value });
+        }
+        (x, y)
+    }
+
+    fn params_for(
+        n_features: usize,
+        wide_features: usize,
+        few_bins: usize,
+        one_pass_samples: usize,
+        parallel: bool,
+    ) -> TreeParams {
+        TreeParams {
+            max_depth: Some(6),
+            min_samples_leaf: 20,
+            features_per_split: n_features,
+            bootstrap: false,
+            features: (0..n_features).collect(),
+            l2: 0.0,
+            wide_features,
+            few_bins,
+            one_pass_samples,
+            parallel,
+        }
+    }
+
+    /// Grow one tree on the data, forcing one way of filling the
+    /// histograms: `true` always takes the one pass, `false` never does.
+    fn grow_forced(
+        x: &Array2<f64>,
+        y: &Array2<f64>,
+        classify: bool,
+        one_pass: bool,
+        parallel: bool,
+    ) -> (Tree, Vec<f64>) {
+        let binned = BinnedFeatures::new(x);
+        let targets = if classify {
+            let index_of_row: Vec<Vec<u32>> = vec![y.column(0).iter().map(|&value| (value > 0.0) as u32).collect()];
+            Targets::classes(index_of_row, &[2])
+        } else {
+            Targets::values(y)
+        };
+        let (wide_features, few_bins, one_pass_samples) =
+            if one_pass { (0, usize::MAX, 0) } else { (usize::MAX, 0, usize::MAX) };
+        let params = params_for(x.ncols(), wide_features, few_bins, one_pass_samples, parallel);
+        grow_tree(&binned, &targets, None, &params, Rng::new(0, 0))
+    }
+
+    /// The two ways of filling the histograms must grow the same tree:
+    /// the same splits, the same predictions, the same saved bytes.
+    #[test]
+    fn one_pass_and_per_feature_grow_the_same_tree() {
+        // (rows, features, parallel): the wide rows and the 8,000-row
+        // narrow case take the parallel branch; the 2,000-row narrow
+        // case stays serial.
+        let shapes = [(2_000, 8, false), (8_000, 8, true), (2_000, 60, false), (2_000, 60, true)];
+        for (n_rows, n_features, parallel) in shapes {
+            for classify in [false, true] {
+                for missing in [false, true] {
+                    let (x, y) = test_data(n_rows, n_features, missing);
+                    let (one_pass, one_pass_gains) = grow_forced(&x, &y, classify, true, parallel);
+                    let (per_feature, per_feature_gains) = grow_forced(&x, &y, classify, false, parallel);
+                    assert_eq!(one_pass, per_feature, "the trees must agree");
+                    assert_eq!(one_pass_gains, per_feature_gains, "the gains must agree");
+                    let predict = |tree: &Tree| crate::tree::sum_tree_predictions(std::slice::from_ref(tree), &x);
+                    assert_eq!(predict(&one_pass), predict(&per_feature), "the predictions must agree");
+                    let saved = |tree: &Tree| serde_json::to_string(tree).expect("a tree must be saveable");
+                    assert_eq!(saved(&one_pass), saved(&per_feature), "the saved bytes must agree");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn one_pass_is_chosen_by_features_bins_and_samples() {
+        let params = params_for(64, WIDE_FEATURES, FEW_BINS, ONE_PASS_SAMPLES, false);
+        let (n, bins, samples) = (WIDE_FEATURES, FEW_BINS, ONE_PASS_SAMPLES);
+        assert!(params.one_pass_for(n, bins, samples), "at all three thresholds the one pass is taken");
+        assert!(!params.one_pass_for(n - 1, bins, samples), "one fewer feature stays per-feature");
+        assert!(!params.one_pass_for(n, bins + 1, samples), "one more bin per feature stays per-feature");
+        assert!(!params.one_pass_for(n, bins, samples - 1), "one fewer sample stays per-feature");
     }
 }

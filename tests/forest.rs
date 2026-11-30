@@ -170,10 +170,10 @@ fn heavily_repeated_values_still_get_fine_bins() {
 
 #[test]
 fn real_data_reaches_the_expected_quality() {
-    // A 10,000-row sample of the California housing data. Real measurements
+    // The California housing data, all 20,640 districts. Real measurements
     // repeat values in ways synthetic data does not (latitude has thousands
     // of rows but only a few hundred distinct values), which once broke the
-    // binning: this test scored 0.71 then, and scores 0.77 now.
+    // binning: this test scored 0.71 then, and scores 0.81 now.
     let table = Table::from_csv("tests/data/california_housing.csv").unwrap();
     let inputs = [
         "median_income",

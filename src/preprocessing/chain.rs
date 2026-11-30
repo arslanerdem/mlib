@@ -49,6 +49,10 @@ impl Transformer for Chain {
         self.fit_transform(table).map(|_| ())
     }
 
+    fn fit_with_targets(&mut self, table: &Table, targets: &Table) -> Result<()> {
+        self.fit_transform_with_targets(table, targets).map(|_| ())
+    }
+
     fn transform(&self, table: &Table) -> Result<Table> {
         let mut table = table.clone();
         for step in &self.steps {
@@ -61,6 +65,18 @@ impl Transformer for Chain {
         let mut table = table.clone();
         for step in &mut self.steps {
             table = step.fit_transform(&table)?;
+        }
+        Ok(table)
+    }
+
+    /// Each step in turn is fitted on the previous step's output, and
+    /// every step sees the same target table — a step that encodes
+    /// columns learns from the target, one that does not ignores it.
+    /// The rows never move, so the targets stay aligned throughout.
+    fn fit_transform_with_targets(&mut self, table: &Table, targets: &Table) -> Result<Table> {
+        let mut table = table.clone();
+        for step in &mut self.steps {
+            table = step.fit_transform_with_targets(&table, targets)?;
         }
         Ok(table)
     }

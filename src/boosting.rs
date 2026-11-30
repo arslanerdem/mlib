@@ -32,7 +32,7 @@ use crate::error::{Error, Result};
 use crate::random::Rng;
 use crate::scores::{self, by_row, class_probabilities, expected_values, starting_score, Wanted};
 use crate::traits::{Estimator, Label, ParamValue, Predictor};
-use crate::tree::{self, BinnedFeatures, Targets, Task, Tree, TreeParams};
+use crate::tree::{self, BinnedFeatures, Targets, Task, Tree, TreeParams, FEW_BINS, ONE_PASS_SAMPLES, WIDE_FEATURES};
 use ndarray::Array2;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -302,9 +302,13 @@ impl Estimator for ValidGradientBoostingSpec {
         let spec = &self.spec;
         tree::check_training_data(data, true)?;
         let n_rows = data.num_rows();
-        let sample_weights = classes::row_weights(&spec.class_weight, data)?.unwrap_or_else(|| vec![1.0; n_rows]);
+        // Each target's scores are fitted with that target's own weights.
+        let weights = classes::weights_per_target(&spec.class_weight, data)?;
 
         let Wanted { values: wanted, groups, classes, classes_per_target } = Wanted::new(spec.task, data)?;
+        // Which target each score belongs to.
+        let target_of_score: Vec<usize> =
+            groups.iter().enumerate().flat_map(|(target, group)| group.clone().map(move |_| target)).collect();
 
         // With early stopping, some rows are held out: no tree is grown on
         // them, and the loss on them tells when to stop.
@@ -313,14 +317,22 @@ impl Estimator for ValidGradientBoostingSpec {
             Some(_) => (0..n_rows).map(|_| rng.chance(spec.validation_fraction)).collect(),
             None => vec![false; n_rows],
         };
-        let training_weights: Vec<f64> = sample_weights
+        let training_weights: Vec<Vec<f64>> = weights
             .iter()
-            .zip(&is_held_out)
-            .map(|(&weight, &held_out)| if held_out { 0.0 } else { weight })
+            .map(|target_weights| {
+                target_weights
+                    .iter()
+                    .zip(&is_held_out)
+                    .map(|(&weight, &held_out)| if held_out { 0.0 } else { weight })
+                    .collect()
+            })
             .collect();
-        let total_weight: f64 = training_weights.iter().sum();
-        let held_out_weight: f64 = sample_weights.iter().sum::<f64>() - total_weight;
-        if total_weight <= 0.0 || (spec.early_stopping_rounds.is_some() && held_out_weight <= 0.0) {
+        let total_weights: Vec<f64> = training_weights.iter().map(|weights| weights.iter().sum()).collect();
+        let held_out_weights: Vec<f64> =
+            weights.iter().zip(&total_weights).map(|(weights, total)| weights.iter().sum::<f64>() - total).collect();
+        let nothing_to_learn_from = total_weights.iter().any(|&total| total <= 0.0)
+            || (spec.early_stopping_rounds.is_some() && held_out_weights.iter().any(|&held_out| held_out <= 0.0));
+        if nothing_to_learn_from {
             return Err(Error::InvalidData(
                 "too few rows to hold some out for early stopping; lower or raise validation_fraction".to_string(),
             ));
@@ -328,13 +340,17 @@ impl Estimator for ValidGradientBoostingSpec {
 
         // Every row starts from the same score: the one that fits the
         // training data best without looking at any feature.
-        let starting_score_of = |wanted: &Vec<f64>, group_size: usize| {
-            let mean = wanted.iter().zip(&training_weights).map(|(w, weight)| w * weight).sum::<f64>() / total_weight;
+        let starting_score_of = |wanted: &Vec<f64>, group_size: usize, target: usize| {
+            let mean = wanted.iter().zip(&training_weights[target]).map(|(w, weight)| w * weight).sum::<f64>()
+                / total_weights[target];
             starting_score(spec.task, group_size, mean)
         };
         let initial_scores: Vec<f64> = groups
             .iter()
-            .flat_map(|group| wanted[group.clone()].iter().map(|wanted| starting_score_of(wanted, group.len())))
+            .enumerate()
+            .flat_map(|(target, group)| {
+                wanted[group.clone()].iter().map(move |wanted| starting_score_of(wanted, group.len(), target))
+            })
             .collect();
         let mut scores: Vec<Vec<f64>> = initial_scores.iter().map(|&score| vec![score; n_rows]).collect();
 
@@ -349,6 +365,9 @@ impl Estimator for ValidGradientBoostingSpec {
             bootstrap: false,
             features: all_features.clone(),
             l2: spec.l2_regularization,
+            wide_features: WIDE_FEATURES,
+            few_bins: FEW_BINS,
+            one_pass_samples: ONE_PASS_SAMPLES,
             parallel: true,
         };
 
@@ -360,9 +379,20 @@ impl Estimator for ValidGradientBoostingSpec {
         for round in 0..spec.n_rounds {
             let expected = expected_values(spec.task, &scores, &groups);
 
-            // The rows this round's trees are grown on.
-            let round_weights: Vec<f64> = if spec.subsample < 1.0 {
-                training_weights.iter().map(|&weight| if rng.chance(spec.subsample) { weight } else { 0.0 }).collect()
+            // The rows this round's trees are grown on: one draw per row,
+            // the same rows left out for every target.
+            let round_weights: Vec<Vec<f64>> = if spec.subsample < 1.0 {
+                let kept: Vec<bool> = (0..n_rows).map(|_| rng.chance(spec.subsample)).collect();
+                training_weights
+                    .iter()
+                    .map(|target_weights| {
+                        target_weights
+                            .iter()
+                            .zip(&kept)
+                            .map(|(&weight, &kept)| if kept { weight } else { 0.0 })
+                            .collect()
+                    })
+                    .collect()
             } else {
                 training_weights.clone()
             };
@@ -381,7 +411,8 @@ impl Estimator for ValidGradientBoostingSpec {
             let grown: Vec<(Tree, Vec<f64>)> = (0..wanted.len())
                 .into_par_iter()
                 .map(|s| {
-                    let (corrections, weights) = newton_steps(spec.task, &wanted[s], &expected[s], &round_weights);
+                    let round_weights = &round_weights[target_of_score[s]];
+                    let (corrections, weights) = newton_steps(spec.task, &wanted[s], &expected[s], round_weights);
                     let targets = Targets::single(corrections);
                     // The tree itself draws nothing at random: it uses every row and feature it is given.
                     let (mut tree, gains) = tree::grow_tree(&binned, &targets, Some(&weights), &params, Rng::new(0, 0));
@@ -401,7 +432,7 @@ impl Estimator for ValidGradientBoostingSpec {
 
             if let Some(patience) = spec.early_stopping_rounds {
                 let expected = expected_values(spec.task, &scores, &groups);
-                let loss = held_out_loss(spec.task, &wanted, &expected, &groups, &sample_weights, &is_held_out);
+                let loss = held_out_loss(spec.task, &wanted, &expected, &groups, &weights, &is_held_out);
                 validation_losses.push(loss);
                 if validation_losses[round] < validation_losses[best_round] {
                     best_round = round;
@@ -519,14 +550,16 @@ fn newton_steps(task: Task, wanted: &[f64], expected: &[f64], sample_weights: &[
 
 /// The model's loss on the held-out rows: mean squared error for
 /// regression, log loss for classification, added up over the targets.
+/// Each target's loss is weighted by that target's own weights.
 /// `wanted` and `expected` are laid out `[score][row]`; `groups` says
-/// which scores belong to which target.
+/// which scores belong to which target, and `weights` is
+/// `[target][row]`.
 fn held_out_loss(
     task: Task,
     wanted: &[Vec<f64>],
     expected: &[Vec<f64>],
     groups: &[Range<usize>],
-    sample_weights: &[f64],
+    weights: &[Vec<f64>],
     is_held_out: &[bool],
 ) -> f64 {
     // Keeps the logarithm finite when a probability rounds to exactly 0.
@@ -544,12 +577,17 @@ fn held_out_loss(
             (Task::Classification, _) => pairs.map(|(wanted, p)| -wanted * log(p)).sum(),
         }
     };
-    let loss_of_row = |row: usize| -> f64 { groups.iter().map(|group| loss_of_target(row, group)).sum() };
-    let held_out = (0..is_held_out.len()).filter(|&row| is_held_out[row]);
-    let (loss, weight) = held_out.fold((0.0, 0.0), |(loss, weight), row| {
-        (loss + sample_weights[row] * loss_of_row(row), weight + sample_weights[row])
-    });
-    loss / weight
+    groups
+        .iter()
+        .enumerate()
+        .map(|(target, group)| {
+            let held_out = (0..is_held_out.len()).filter(|&row| is_held_out[row]);
+            let (loss, weight) = held_out.fold((0.0, 0.0), |(loss, weight), row| {
+                (loss + weights[target][row] * loss_of_target(row, group), weight + weights[target][row])
+            });
+            loss / weight
+        })
+        .sum()
 }
 
 /// A trained boosted model: learned state only, no reference to the

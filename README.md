@@ -70,7 +70,9 @@ let pipe = Pipeline::new(vec![Box::new(pre)], Box::new(boosting));
 
 A linear model is the plain baseline to compare them with — least
 squares for regression, logistic regression for classification — and
-its coefficients can be read off by name:
+its coefficients can be read off by name. An `l1_regularization`
+penalty drops the features it does not need (their coefficients are
+exactly 0); an `l2_regularization` penalty only shrinks them:
 
 ```rust
 let baseline = LinearModelSpec::regressor().build()?.fit(&encoded)?;

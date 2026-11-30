@@ -183,12 +183,12 @@ fn real_data_with_holes_scores_like_scikit_learn() {
     // Reference: scikit-learn 1.9.1 on the same rows with the same holes,
     // first 8,000 rows to fit and last 2,000 to score.
     //   HistGradientBoostingRegressor (100 rounds, depth 6, 20 per leaf):
-    //     R² 0.6311 with the holes left in, 0.6187 after median imputing.
-    //   RandomForestRegressor (100 trees), six seeds: R² 0.611 to 0.619
-    //     with the holes left in, 0.603 to 0.612 after median imputing.
+    //     R² 0.6717 with the holes left in, 0.6573 after median imputing.
+    //   RandomForestRegressor (100 trees), six seeds: R² 0.687 to 0.692
+    //     with the holes left in, 0.681 to 0.689 after median imputing.
     // This split is by position, so the last rows are districts unlike
     // the first, and on it mlib's forest scores about 0.01 below
-    // scikit-learn's with or without holes (0.660 against 0.669 on the
+    // scikit-learn's with or without holes (0.705 against 0.719 on the
     // complete data). What is checked here is that using the holes gains
     // as much as it does there.
     let (train, test) = split(&housing_with_holes());
@@ -197,28 +197,29 @@ fn real_data_with_holes_scores_like_scikit_learn() {
     let boosting = GradientBoostingSpec::regressor().build().unwrap();
     let native = boosting.fit(&train).unwrap().score(&test).unwrap();
     let imputed = boosting.fit(&train_filled).unwrap().score(&test_filled).unwrap();
-    assert!((native - 0.6311).abs() < 0.015, "boosting with holes: {native}");
-    assert!((imputed - 0.6187).abs() < 0.015, "boosting, imputed: {imputed}");
+    assert!((native - 0.6717).abs() < 0.015, "boosting with holes: {native}");
+    assert!((imputed - 0.6573).abs() < 0.015, "boosting, imputed: {imputed}");
     assert!(native > imputed, "boosting: {native} with holes, {imputed} imputed");
 
     let forest = RandomForestSpec::regressor().seed(1).build().unwrap();
     let native = forest.fit(&train).unwrap().score(&test).unwrap();
     let imputed = forest.fit(&train_filled).unwrap().score(&test_filled).unwrap();
-    assert!((native - 0.615).abs() < 0.02, "forest with holes: {native}");
-    assert!((imputed - 0.607).abs() < 0.02, "forest, imputed: {imputed}");
+    assert!((native - 0.689).abs() < 0.02, "forest with holes: {native}");
+    assert!((imputed - 0.685).abs() < 0.02, "forest, imputed: {imputed}");
     assert!(native > imputed + 0.003, "forest: {native} with holes, {imputed} imputed");
 
-    // A classifier: is the district dearer than the median one? (scikit-learn: 0.840)
+    // A classifier: is the district dearer than the median one? (scikit-learn: 0.8365)
     let median = {
         let mut values = housing().y.column(0).to_vec();
         values.sort_unstable_by(f64::total_cmp);
-        (values[4999] + values[5000]) / 2.0
+        let n = values.len();
+        (values[(n - 1) / 2] + values[n / 2]) / 2.0
     };
     let (mut train, mut test) = (train, test);
     train.y.mapv_inplace(|value| (value > median) as u8 as f64);
     test.y.mapv_inplace(|value| (value > median) as u8 as f64);
     let accuracy = GradientBoostingSpec::default().build().unwrap().fit(&train).unwrap().score(&test).unwrap();
-    assert!((accuracy - 0.840).abs() < 0.015, "boosting classifier with holes: {accuracy}");
+    assert!((accuracy - 0.8365).abs() < 0.015, "boosting classifier with holes: {accuracy}");
 }
 
 #[test]

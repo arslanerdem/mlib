@@ -188,7 +188,7 @@ const HOUSING_INPUTS: [&str; 8] =
 
 #[test]
 fn real_data_reaches_the_expected_quality() {
-    // The same California housing sample the forest is tested on.
+    // The same California housing data the forest is tested on.
     // scikit-learn's histogram gradient boosting scores about the same.
     let table = Table::from_csv("tests/data/california_housing.csv").unwrap();
     let study = ModelData::new(&table, ModelSpec::new(&HOUSING_INPUTS, &["median_house_value"])).unwrap();
