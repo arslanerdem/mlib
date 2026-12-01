@@ -75,6 +75,16 @@ pub struct Tree {
     /// Not saved: it is read off the nodes when a model is loaded.
     #[serde(skip_serializing)]
     sends_missing_left: bool,
+    /// Whether every split's children and every leaf's values lie
+    /// inside the arrays. Always true for a tree this library grew;
+    /// a hand-edited saved file could break it. When it holds (and
+    /// the rows are wide enough), prediction may skip the bounds
+    /// checks in its hot loop. Not saved: read off the nodes.
+    #[serde(skip_serializing)]
+    structure_is_valid: bool,
+    /// The largest feature index any split looks at. Not saved.
+    #[serde(skip_serializing)]
+    max_feature: usize,
 }
 
 /// A tree as it is read from a saved model.
@@ -234,16 +244,57 @@ impl TreeNode {
         let goes_left = row[self.feature as usize] <= self.threshold;
         self.left_or_leaf as usize + if goes_left { 0 } else { 1 }
     }
+
+    /// `child_for` without the bounds check on the row.
+    ///
+    /// # Safety
+    /// The row must hold a value at this node's feature index.
+    #[inline]
+    unsafe fn child_for_unchecked(&self, row: &[f64]) -> usize {
+        // SAFETY: the caller guarantees the feature index is in range.
+        let value = unsafe { *row.get_unchecked((self.feature & !MISSING_LEFT) as usize) };
+        let goes_left = (value <= self.threshold) | (value.is_nan() & (self.feature & MISSING_LEFT != 0));
+        self.left_or_leaf as usize + if goes_left { 0 } else { 1 }
+    }
+
+    /// `child_for_missing_right` without the bounds check on the row.
+    ///
+    /// # Safety
+    /// The row must hold a value at this node's feature index.
+    #[inline]
+    unsafe fn child_for_missing_right_unchecked(&self, row: &[f64]) -> usize {
+        // SAFETY: the caller guarantees the feature index is in range.
+        let goes_left = unsafe { *row.get_unchecked(self.feature as usize) } <= self.threshold;
+        self.left_or_leaf as usize + if goes_left { 0 } else { 1 }
+    }
 }
 
 /// How many rows walk down a tree side by side (see `add_predictions`).
 const ROWS_IN_STEP: usize = 8;
 
+/// How many trees are walked over the rows together (see
+/// `sum_tree_predictions`).
+const TREES_IN_CHUNK: usize = 10;
+
 impl Tree {
     /// A tree from its nodes and its leaves' predictions.
     pub(crate) fn new(nodes: Vec<TreeNode>, leaf_values: Vec<f64>, n_outputs: usize) -> Tree {
         let sends_missing_left = nodes.iter().any(TreeNode::missing_goes_left);
-        Tree { nodes, leaf_values, n_outputs, sends_missing_left }
+        // Read off the nodes once, so prediction can skip its bounds
+        // checks when the tree is well formed (see `add_predictions`).
+        let mut structure_is_valid = !nodes.is_empty();
+        let mut max_feature = 0;
+        for node in &nodes {
+            if node.is_leaf() {
+                let end =
+                    (node.left_or_leaf as usize).checked_mul(n_outputs).and_then(|start| start.checked_add(n_outputs));
+                structure_is_valid &= end.is_some_and(|end| end <= leaf_values.len());
+            } else {
+                structure_is_valid &= node.left_or_leaf as usize + 1 < nodes.len();
+                max_feature = max_feature.max((node.feature & !MISSING_LEFT) as usize);
+            }
+        }
+        Tree { nodes, leaf_values, n_outputs, sends_missing_left, structure_is_valid, max_feature }
     }
 
     /// How many nodes the tree has, splits and leaves together.
@@ -337,22 +388,32 @@ impl Tree {
     /// walks in flight the CPU fetches their nodes at the same time instead
     /// of one after another, which makes prediction two to three times faster.
     pub(crate) fn add_predictions(&self, rows: &[f64], n_features: usize, totals: &mut [f64]) {
-        if self.sends_missing_left {
-            self.walk(rows, n_features, totals, TreeNode::child_for)
-        } else {
-            self.walk(rows, n_features, totals, TreeNode::child_for_missing_right)
+        // When the tree is well formed (checked once, when it was
+        // built) and the rows hold every feature it splits on, the
+        // walk may skip its bounds checks: every position it visits
+        // and every feature it reads is then known to be in range.
+        // Anything else takes the checked walk, exactly as before.
+        let unchecked = self.structure_is_valid && self.max_feature < n_features;
+        match (self.sends_missing_left, unchecked) {
+            (true, true) => self.walk::<true, true>(rows, n_features, totals),
+            (true, false) => self.walk::<false, true>(rows, n_features, totals),
+            (false, true) => self.walk::<true, false>(rows, n_features, totals),
+            (false, false) => self.walk::<false, false>(rows, n_features, totals),
         }
     }
 
-    /// `add_predictions`, with the way a node picks a child given, so
-    /// that each way gets its own copy of the loop.
+    /// `add_predictions`, with the two choices that shape the hot loop
+    /// fixed at compile time, so each combination gets its own copy of
+    /// the loop. With `UNCHECKED`, the node and feature lookups skip
+    /// their bounds checks; the caller must then guarantee the tree
+    /// is well formed and the rows hold every feature it splits on
+    /// (see `add_predictions`).
     #[inline(always)]
-    fn walk(
+    fn walk<const UNCHECKED: bool, const MISSING_LEFT: bool>(
         &self,
         rows: &[f64],
         n_features: usize,
         totals: &mut [f64],
-        child_for: impl Fn(&TreeNode, &[f64]) -> usize,
     ) {
         let row_groups = rows.chunks(n_features * ROWS_IN_STEP);
         let total_groups = totals.chunks_mut(self.n_outputs * ROWS_IN_STEP);
@@ -363,9 +424,26 @@ impl Tree {
             while any_moved {
                 any_moved = false;
                 for (position, row) in position.iter_mut().zip(rows.chunks(n_features)) {
-                    let node = &self.nodes[*position];
+                    let node = if UNCHECKED {
+                        // SAFETY: guaranteed by the caller (see above).
+                        unsafe { self.nodes.get_unchecked(*position) }
+                    } else {
+                        &self.nodes[*position]
+                    };
                     if !node.is_leaf() {
-                        *position = child_for(node, row);
+                        *position = if MISSING_LEFT {
+                            if UNCHECKED {
+                                // SAFETY: guaranteed by the caller (see above).
+                                unsafe { node.child_for_unchecked(row) }
+                            } else {
+                                node.child_for(row)
+                            }
+                        } else if UNCHECKED {
+                            // SAFETY: guaranteed by the caller (see above).
+                            unsafe { node.child_for_missing_right_unchecked(row) }
+                        } else {
+                            node.child_for_missing_right(row)
+                        };
                         any_moved = true;
                     }
                 }
@@ -388,22 +466,24 @@ pub(crate) fn sum_tree_predictions(trees: &[Tree], x: &Array2<f64>) -> Vec<f64> 
     // Invariant: a standard-layout array is one contiguous row-major slice.
     let values = x.as_slice().unwrap();
 
-    // Rows are handled in blocks, in parallel. Within a block each tree
-    // visits all the rows before the next tree starts, which keeps the
-    // tree's nodes in the CPU cache. Blocks are large enough for that
-    // to pay off, and small enough to keep every core busy.
+    // Rows are handled in blocks, in parallel, and the trees in
+    // chunks: within a chunk each block's totals stay in cache across
+    // its trees, and every thread walks the same trees at the same
+    // time, so their nodes are loaded once between them. Blocks are
+    // large enough for that to pay off, and small enough to keep
+    // every core busy.
     let block_rows = (x.nrows() / (2 * rayon::current_num_threads())).clamp(256, 16_384);
-    let blocks: Vec<Vec<f64>> = values
-        .par_chunks(n_features * block_rows)
-        .map(|block| {
-            let mut totals = vec![0.0; block.len() / n_features * n_outputs];
-            for tree in trees {
-                tree.add_predictions(block, n_features, &mut totals);
-            }
-            totals
-        })
-        .collect();
-    blocks.concat()
+    let mut totals = vec![0.0; values.len() / n_features * n_outputs];
+    for tree_chunk in trees.chunks(TREES_IN_CHUNK) {
+        values.par_chunks(n_features * block_rows).zip(totals.par_chunks_mut(n_outputs * block_rows)).for_each(
+            |(block, block_totals)| {
+                for tree in tree_chunk {
+                    tree.add_predictions(block, n_features, block_totals);
+                }
+            },
+        );
+    }
+    totals
 }
 
 /// Reject data a model cannot learn from. Tree models take missing

@@ -61,6 +61,15 @@ fn check_colour_and_size(model: &dyn Predictor, test: &EncodedData) {
 fn forests_pass_the_conformance_battery() {
     check_estimator(&RandomForestSpec::new().n_trees(10).build().unwrap());
     check_estimator(&RandomForestSpec::regressor().n_trees(10).build().unwrap());
+    check_estimator(&RandomForestSpec::new().n_trees(10).skip_constant_features(true).build().unwrap());
+    check_estimator(
+        &RandomForestSpec::regressor()
+            .n_trees(10)
+            .max_features(MaxFeatures::Sqrt)
+            .skip_constant_features(true)
+            .build()
+            .unwrap(),
+    );
 }
 
 #[test]
@@ -294,4 +303,129 @@ fn a_fitted_tree_can_be_read_node_by_node() {
     };
     assert_eq!(by_hand, tree.predict_row(&row));
     assert!((by_hand.iter().sum::<f64>() - 1.0).abs() < 1e-9); // class probabilities
+}
+
+/// Data in Covertype's shape: 44 one-hot "soil" columns tied to an
+/// elevation feature (each row has exactly one soil, and the soil
+/// follows the elevation), 10 continuous features, five classes.
+/// The class is a band of a latent score (elevation, aspect, and a
+/// per-soil effect), so the soil columns move rows across band
+/// boundaries and a tree must split on them to get those rows
+/// right. Once a tree splits on elevation a few times, most soil
+/// columns are constant in a node.
+fn wide_binary(n: usize, seed: u64) -> EncodedData {
+    let mut rng = Rng::new(seed, 0);
+    let mut uniform = move || rng.next_u64() as f64 / u64::MAX as f64;
+    let soil_of = |elevation: f64, jitter: f64| ((elevation + jitter).clamp(0.0, 0.999) * 44.0) as usize;
+    let soil_effect = |soil: usize| ((soil * 7 % 5) as f64) - 2.0; // -2..=2
+    let mut x = Array2::zeros((n, 54));
+    let mut y = Array2::zeros((n, 1));
+    for i in 0..n {
+        let elevation = uniform();
+        let aspect = uniform();
+        let soil = soil_of(elevation, (uniform() - 0.5) * 0.12);
+        x[[i, soil]] = 1.0;
+        x[[i, 44]] = elevation;
+        x[[i, 45]] = aspect;
+        for f in 46..54 {
+            x[[i, f]] = uniform();
+        }
+        let latent = 0.65 * elevation + 0.35 * aspect + 0.09 * soil_effect(soil) + (uniform() - 0.5) * 0.08;
+        let class = ((latent.clamp(0.0, 0.999)) * 5.0) as usize;
+        y[[i, 0]] = if uniform() < 0.05 { (uniform() * 5.0) as usize as f64 } else { class as f64 };
+    }
+    EncodedData::new(x, y).unwrap()
+}
+
+#[test]
+fn skipping_constant_features_helps_on_wide_binary_data() {
+    // Deep in these trees most of the 44 soil columns are constant,
+    // so without the skip most of the seven draws per node are
+    // wasted on features that cannot split. With it, every draw
+    // lands on a feature that can: better splits, higher accuracy,
+    // and smaller trees (the leaves go pure sooner). The same
+    // effect measured +0.0149 on Covertype itself
+    // (implementation-notes §4n).
+    let (train, test) = (wide_binary(8_000, 1), wide_binary(3_000, 2));
+    let (mut off, mut on) = (0.0, 0.0);
+    let (mut off_nodes, mut on_nodes) = (0, 0);
+    for seed in [1, 2, 3] {
+        for (skip, total, nodes) in [(false, &mut off, &mut off_nodes), (true, &mut on, &mut on_nodes)] {
+            let model = RandomForestSpec::new()
+                .n_trees(30)
+                .seed(seed)
+                .skip_constant_features(skip)
+                .build()
+                .unwrap()
+                .fit(&train)
+                .unwrap();
+            *total += model.score(&test).unwrap();
+            *nodes += model.trees().map(|tree| tree.n_nodes()).sum::<usize>();
+        }
+    }
+    let (off, on) = (off / 3.0, on / 3.0);
+    assert!(on > off + 0.004, "skipping constants: {on} against {off} without");
+    assert!(on_nodes < off_nodes, "the skipping forest's trees are smaller: {on_nodes} against {off_nodes}");
+}
+
+#[test]
+fn skipping_constants_off_is_the_old_forest() {
+    // Off is the default, and off must reproduce the forest from
+    // before the setting existed, bit for bit.
+    let data = wide_binary(2000, 1);
+    let by_default = RandomForestSpec::new().n_trees(20).seed(3).build().unwrap().fit(&data).unwrap();
+    let explicit_off =
+        RandomForestSpec::new().n_trees(20).seed(3).skip_constant_features(false).build().unwrap().fit(&data).unwrap();
+    assert_eq!(by_default, explicit_off);
+
+    // A spec saved before the setting existed has no such field; it
+    // loads with the skip off and fits the same forest.
+    let old_json = r#"{"task":"Classification","n_trees":20,"max_depth":null,"max_features":"Sqrt","min_samples_leaf":1,"bootstrap":true,"seed":3,"class_weight":"None"}"#;
+    let old_spec: RandomForestSpec = serde_json::from_str(old_json).unwrap();
+    assert!(!old_spec.skip_constant_features);
+    assert_eq!(old_spec.build().unwrap().fit(&data).unwrap(), by_default);
+}
+
+#[test]
+fn skipping_constants_is_deterministic() {
+    let data = wide_binary(3000, 1);
+    let spec = RandomForestSpec::new().n_trees(20).seed(5).skip_constant_features(true).build().unwrap();
+    let saved = |fitted: &FittedRandomForest| serde_json::to_string(fitted).unwrap();
+    assert_eq!(saved(&spec.fit(&data).unwrap()), saved(&spec.fit(&data).unwrap()));
+
+    // The number of cores must not change the forest.
+    let fit = || spec.fit(&data).unwrap();
+    let on_one_core = rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap().install(fit);
+    let on_four_cores = rayon::ThreadPoolBuilder::new().num_threads(4).build().unwrap().install(fit);
+    assert_eq!(saved(&on_one_core), saved(&on_four_cores));
+}
+
+#[test]
+fn predictions_do_not_depend_on_the_number_of_cores() {
+    // Prediction sums the trees in chunks over blocks of rows; the
+    // chunking must not change a single number, on any core count.
+    let data = wide_binary(5000, 2);
+    let forest = RandomForestSpec::new().n_trees(20).seed(5).build().unwrap().fit(&data).unwrap();
+    let on_one_core = rayon::ThreadPoolBuilder::new()
+        .num_threads(1)
+        .build()
+        .unwrap()
+        .install(|| forest.predict_proba(&data).unwrap());
+    let on_four_cores = rayon::ThreadPoolBuilder::new()
+        .num_threads(4)
+        .build()
+        .unwrap()
+        .install(|| forest.predict_proba(&data).unwrap());
+    assert_eq!(on_one_core, on_four_cores);
+}
+
+#[test]
+fn skip_constant_features_can_be_set_by_name() {
+    let mut spec = RandomForestSpec::new().build().unwrap();
+    assert!(!spec.spec().skip_constant_features);
+    spec.set_param("skip_constant_features", &ParamValue::Bool(true)).unwrap();
+    assert!(spec.spec().skip_constant_features);
+    spec.set_param("skip_constant_features", &ParamValue::Bool(false)).unwrap();
+    assert!(!spec.spec().skip_constant_features);
+    assert!(spec.set_param("skip_constant_features", &ParamValue::Int(1)).is_err());
 }

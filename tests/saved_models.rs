@@ -69,6 +69,8 @@ fn fitted_pipelines(table: &Table) -> Vec<(&'static str, FittedPipeline, ModelSp
     let fit_target_ordered =
         |model: Box<dyn AnyEstimator>, targets: &[&str]| fit_after(preprocessing_target_ordered(), model, targets);
     let forest = RandomForestSpec::new().n_trees(5).max_depth(Some(4)).seed(1).build().unwrap();
+    let forest_skip_constant =
+        RandomForestSpec::new().n_trees(5).max_depth(Some(4)).seed(1).skip_constant_features(true).build().unwrap();
     let forest_two_targets = RandomForestSpec::regressor().n_trees(5).max_depth(Some(4)).seed(1).build().unwrap();
     let boosting = GradientBoostingSpec::new().n_rounds(5).max_depth(Some(3)).build().unwrap();
     let boosting_regressor = GradientBoostingSpec::regressor()
@@ -100,6 +102,7 @@ fn fitted_pipelines(table: &Table) -> Vec<(&'static str, FittedPipeline, ModelSp
         named("forest_missing_values", fit_with_holes(Box::new(forest.clone()), &["survived"])),
         named("boosting_missing_values", fit_with_holes(Box::new(boosting_with_holes), &["survived"])),
         named("forest_target_ordered", fit_target_ordered(Box::new(forest), &["survived"])),
+        named("forest_skip_constant", fit(Box::new(forest_skip_constant), &["survived"])),
     ]
 }
 

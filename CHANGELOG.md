@@ -4,6 +4,30 @@ What changed in each release, written for someone using the library.
 The record starts at 0.1.0; versions 0.0.1 to 0.0.3 were early
 snapshots published while the design settled.
 
+## 0.1.4 — 2026-11-30
+
+- **The forest can skip features that cannot split.** The new
+  `skip_constant_features` setting on `RandomForestSpec` (off by
+  default) makes each split's random feature draw skip the
+  features that are constant across the node's rows — drawing one
+  wastes the draw, since it cannot split the node. On data with
+  many binary or one-hot features most draws are wasted that way
+  deep in a tree; with the setting on, every draw lands on a
+  feature that can split. On Covertype that is worth about 1.5
+  points of accuracy (0.968 against 0.953, scikit-learn 0.956) at
+  about a sixth more fit time, and the trees come out half the
+  size; on continuous data it changes nothing. Off is the old
+  forest exactly.
+- **Prediction does less work.** Trees are now walked over the
+  rows in chunks, so each block of rows keeps its running totals
+  in cache across several trees while every core walks the same
+  trees at the same time, and a tree whose structure has been
+  checked once (when it was fitted or loaded) is walked without
+  bounds checks in the inner loop. Same predictions, bit for
+  bit; about 7% less CPU time single-threaded on Covertype
+  (about 4% across four cores on the test machine). Boosting
+  shares the path and gets the same gain.
+
 ## 0.1.3 — 2026-11-28
 
 - **A target-ordered encoder for categories.** `TargetOrderedEncoder`

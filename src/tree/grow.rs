@@ -18,6 +18,12 @@ pub(crate) struct TreeParams {
     pub min_samples_leaf: usize,
     /// How many randomly chosen features to try at each split.
     pub features_per_split: usize,
+    /// Whether the random choice at each split skips features that are
+    /// constant across the node's samples (they cannot split it, so
+    /// drawing one wastes the draw). Only the forest turns this on,
+    /// and only when its spec asks; see
+    /// `mlib-docs/implementation-notes.md` §4n and §4o.
+    pub skip_constant_features: bool,
     pub bootstrap: bool,
     /// The features the tree may split on, in increasing order.
     pub features: Vec<usize>,
@@ -402,7 +408,11 @@ impl<'a> TreeBuilder<'a> {
     /// now known to be constant across its samples.
     fn best_split(&mut self, node: &mut PendingNode) -> (Option<Split>, usize) {
         if self.params.features_per_split < self.feature_order.len() {
-            return self.best_split_over_random_features(node);
+            return if self.params.skip_constant_features {
+                self.best_split_over_random_features_skipping_constants(node)
+            } else {
+                self.best_split_over_random_features(node)
+            };
         }
         if node.histograms.is_none() && self.keeps_histograms(node) {
             // Only the root arrives here: every other large node was
@@ -542,6 +552,103 @@ impl<'a> TreeBuilder<'a> {
         (best, n_constant)
     }
 
+    /// Try a random subset of the features that can split the node and
+    /// return the best split found. Like
+    /// `best_split_over_random_features`, except that the features
+    /// constant across the node's samples are found first and never
+    /// drawn, so every draw lands on a feature that can split. On data
+    /// with many binary features most draws are wasted without this;
+    /// see `mlib-docs/implementation-notes.md` §4n for the measurements.
+    ///
+    /// Constancy comes from the node's histograms when it has them
+    /// (one occupied bin); a large node fills them first, as in
+    /// `best_split`, and its children inherit them. A small node pays
+    /// a scan of the bin codes instead, stopping at the second
+    /// distinct code in each feature. Either way the answer is the
+    /// same: a feature is constant here exactly when its samples all
+    /// share one bin.
+    ///
+    /// During the search `feature_order` has the same three parts as
+    /// in `best_split_over_random_features`:
+    ///
+    /// ```text
+    /// [ constant here | not yet examined | examined, not constant ]
+    ///   0..n_constant   n_constant..end    end..
+    /// ```
+    fn best_split_over_random_features_skipping_constants(&mut self, node: &mut PendingNode) -> (Option<Split>, usize) {
+        let (min_samples_leaf, l2) = (self.params.min_samples_leaf as f64, self.params.l2);
+        let mut best: Option<Split> = None;
+        let mut score_to_beat = node.totals.score(l2) * MIN_IMPROVEMENT;
+
+        if node.histograms.is_none() && self.keeps_histograms(node) {
+            // Only the root arrives here without histograms of its own:
+            // every other large node was given its histograms when its
+            // parent was split.
+            let mut histograms = self.empty_histograms();
+            self.fill_histograms(&mut histograms, node);
+            node.histograms = Some(histograms);
+        }
+
+        // Find the features constant across the node's samples and
+        // move them behind `n_constant`, where no draw can reach them.
+        let mut n_constant = node.n_constant;
+        match &node.histograms {
+            Some(histograms) => {
+                for position in node.n_constant..self.feature_order.len() {
+                    let feature = self.feature_order[position];
+                    if histograms[feature].n_occupied_bins() == 1 {
+                        self.feature_order.swap(position, n_constant);
+                        n_constant += 1;
+                    }
+                }
+            }
+            None => {
+                let samples = &self.samples[node.start..node.end];
+                for position in node.n_constant..self.feature_order.len() {
+                    let feature = self.feature_order[position];
+                    let bins = self.binned.bins(feature);
+                    let first = bins[samples[0].row as usize];
+                    if samples.iter().all(|sample| bins[sample.row as usize] == first) {
+                        self.feature_order.swap(position, n_constant);
+                        n_constant += 1;
+                    }
+                }
+            }
+        }
+
+        // Draw from the features that can split. As without the skip,
+        // drawing continues past `features_per_split` until a valid
+        // split is found or the features run out.
+        let mut end = self.feature_order.len();
+        let mut draws = 0;
+        while end > n_constant && (draws < self.params.features_per_split || best.is_none()) {
+            draws += 1;
+            let position = n_constant + self.rng.below(end - n_constant);
+            let feature = self.feature_order[position];
+            end -= 1;
+            self.feature_order.swap(position, end);
+
+            let missing_bin = self.binned.missing_bin(feature);
+            let cut = match &node.histograms {
+                Some(histograms) => {
+                    histograms[feature].best_cut(&node.totals, min_samples_leaf, score_to_beat, l2, missing_bin)
+                }
+                None => {
+                    let samples = &self.samples[node.start..node.end];
+                    self.histogram.fill(self.binned.bins(feature), samples, self.targets);
+                    let cut = self.histogram.best_cut(&node.totals, min_samples_leaf, score_to_beat, l2, missing_bin);
+                    self.histogram.clear();
+                    cut
+                }
+            };
+            if let Some(cut) = cut {
+                score_to_beat = cut.score;
+                best = Some(Split::new(feature, cut));
+            }
+        }
+        (best, n_constant)
+    }
+
     /// Rearrange a node's samples so those going left come first, keeping
     /// the order within each side. Returns how many go left.
     ///
@@ -638,6 +745,7 @@ mod tests {
             max_depth: Some(6),
             min_samples_leaf: 20,
             features_per_split: n_features,
+            skip_constant_features: false,
             bootstrap: false,
             features: (0..n_features).collect(),
             l2: 0.0,

@@ -362,6 +362,7 @@ impl Estimator for ValidGradientBoostingSpec {
             max_depth: spec.max_depth,
             min_samples_leaf: spec.min_samples_leaf,
             features_per_split: data.num_features(),
+            skip_constant_features: false,
             bootstrap: false,
             features: all_features.clone(),
             l2: spec.l2_regularization,

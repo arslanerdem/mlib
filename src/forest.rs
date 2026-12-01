@@ -89,6 +89,16 @@ pub struct RandomForestSpec {
     pub max_depth: Option<usize>,
     /// Default `Sqrt`.
     pub max_features: MaxFeatures,
+    /// Whether each split's random feature draw skips the features
+    /// that are constant across the node's rows. Such a feature
+    /// cannot split the node, so drawing it wastes the draw; on data
+    /// with many binary or one-hot features most draws are wasted
+    /// that way. With this on, every draw lands on a feature that
+    /// can split. It only matters when `max_features` draws a subset;
+    /// with `MaxFeatures::All` every feature is examined anyway.
+    /// Default false (every draw counts, as before).
+    #[serde(default)]
+    pub skip_constant_features: bool,
     /// Default 1.
     pub min_samples_leaf: usize,
     /// Whether each tree trains on a bootstrap sample of the rows. Default true.
@@ -108,6 +118,7 @@ impl Default for RandomForestSpec {
             n_trees: 100,
             max_depth: None,
             max_features: MaxFeatures::Sqrt,
+            skip_constant_features: false,
             min_samples_leaf: 1,
             bootstrap: true,
             seed: 0,
@@ -150,6 +161,36 @@ impl RandomForestSpec {
     /// How many features each split may choose from.
     pub fn max_features(mut self, max_features: MaxFeatures) -> RandomForestSpec {
         self.max_features = max_features;
+        self
+    }
+
+    /// Whether each split's random feature draw skips the features
+    /// that are constant across the node's rows. Such a feature
+    /// cannot split the node, so drawing it wastes the draw. On data
+    /// with many binary or one-hot features — where deep in a tree
+    /// most of them are constant — skipping them lets every draw
+    /// land on a feature that can split, which can be worth a point
+    /// or two of accuracy there. It costs nothing where it does not
+    /// help, and it only matters when `max_features` draws a subset.
+    ///
+    /// ```
+    /// use mlib::ndarray::Array2;
+    /// use mlib::prelude::*;
+    ///
+    /// // 400 rows; 20 binary features, of which only the first two
+    /// // set the class (their exclusive-or). Deep in a tree the
+    /// // other 18 are constant and cannot split, so draws landing
+    /// // on them would be wasted.
+    /// let x = Array2::from_shape_fn((400, 20), |(row, feature)| ((row * 31 + feature * 17) % 97 % 2) as f64);
+    /// let y = Array2::from_shape_fn((400, 1), |(row, _)| if x[[row, 0]] + x[[row, 1]] == 1.0 { 1.0 } else { 0.0 });
+    /// let data = EncodedData::new(x, y)?;
+    /// let spec = RandomForestSpec::default().n_trees(20).skip_constant_features(true).build()?;
+    /// assert!(spec.spec().skip_constant_features);
+    /// assert!(spec.fit(&data)?.score(&data)? > 0.9);
+    /// # Ok::<(), Error>(())
+    /// ```
+    pub fn skip_constant_features(mut self, skip: bool) -> RandomForestSpec {
+        self.skip_constant_features = skip;
         self
     }
 
@@ -258,6 +299,7 @@ impl Estimator for ValidRandomForestSpec {
             max_depth: spec.max_depth,
             min_samples_leaf: spec.min_samples_leaf,
             features_per_split: spec.max_features.count(data.num_features()),
+            skip_constant_features: spec.skip_constant_features,
             bootstrap: spec.bootstrap,
             features: (0..data.num_features()).collect(),
             l2: 0.0,
@@ -297,6 +339,7 @@ impl Estimator for ValidRandomForestSpec {
 
     /// Parameters: `n_trees`, `min_samples_leaf`, `seed` (Int);
     /// `max_depth` (Int, or Text "none" for unlimited); `bootstrap` (Bool);
+    /// `skip_constant_features` (Bool);
     /// `max_features` (Text "all" / "sqrt" / "log2", or a Float fraction);
     /// `class_weight` (Text "none" / "balanced").
     fn set_param(&mut self, name: &str, value: &ParamValue) -> Result<()> {
@@ -318,6 +361,10 @@ impl Estimator for ValidRandomForestSpec {
             }
             "bootstrap" => match value {
                 ParamValue::Bool(bootstrap) => spec.bootstrap = *bootstrap,
+                _ => return Err(invalid()),
+            },
+            "skip_constant_features" => match value {
+                ParamValue::Bool(skip) => spec.skip_constant_features = *skip,
                 _ => return Err(invalid()),
             },
             "max_features" => {
