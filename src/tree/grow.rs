@@ -42,6 +42,12 @@ pub(crate) struct TreeParams {
     /// samples. Always `ONE_PASS_SAMPLES` in production; tests set it
     /// to 0 or `usize::MAX` to force one way or the other.
     pub one_pass_samples: usize,
+    /// The one pass is taken only when the rayon pool the fit runs on
+    /// has at most this many threads: with more cores the per-feature
+    /// fill parallelises over the features and wins. Always
+    /// `ONE_PASS_THREADS` in production; tests set it to 0 or
+    /// `usize::MAX` to force one way or the other.
+    pub one_pass_threads: usize,
     /// Whether the tree may spread its own work over the cores. Turn it
     /// off when many trees are grown at the same time.
     pub parallel: bool,
@@ -51,11 +57,16 @@ impl TreeParams {
     /// Whether a node with this many features still to examine, this
     /// many bins per feature on average, and this many samples fills
     /// its histograms in one pass over the rows. The one pass only pays
-    /// when the node is big, the feature set is wide, and the features
-    /// are mostly low-cardinality; see `mlib-docs/implementation-notes.md`
-    /// §4i for the measurements behind the thresholds.
-    fn one_pass_for(&self, n_candidates: usize, mean_bins: usize, n_samples: usize) -> bool {
-        n_candidates >= self.wide_features && mean_bins <= self.few_bins && n_samples >= self.one_pass_samples
+    /// when the node is big, the feature set is wide, the features
+    /// are mostly low-cardinality, and few threads are available —
+    /// with many cores the per-feature fill parallelises over the
+    /// features and wins; see `mlib-docs/implementation-notes.md` §4i
+    /// for the measurements behind the thresholds.
+    fn one_pass_for(&self, n_candidates: usize, mean_bins: usize, n_samples: usize, n_threads: usize) -> bool {
+        n_candidates >= self.wide_features
+            && mean_bins <= self.few_bins
+            && n_samples >= self.one_pass_samples
+            && n_threads <= self.one_pass_threads
     }
 }
 
@@ -108,6 +119,14 @@ pub(crate) const FEW_BINS: usize = 64;
 /// Below this, one pass over the rows saves too little to cover the
 /// extra bookkeeping. Measured on this machine; see §4i.
 pub(crate) const ONE_PASS_SAMPLES: usize = 150_000;
+
+/// The most threads in the rayon pool for which the one pass is
+/// taken. The one pass wins by keeping the touched histogram cells
+/// in the fastest cache; the per-feature fill wins by spreading the
+/// features over the cores, so once the pool has more than a couple
+/// of threads the per-feature fill is faster. The one pass won on a
+/// 1.5-CPU machine and lost on a 10-core one; see §4i.
+pub(crate) const ONE_PASS_THREADS: usize = 2;
 
 /// The most features one thread fills at once in the one-pass fill:
 /// four single-channel histograms (24 KiB) fit in the fastest cache
@@ -311,7 +330,7 @@ impl<'a> TreeBuilder<'a> {
         // fill, and the mean is never used.
         let total_bins: usize = candidates.iter().map(|&feature| self.binned.n_bins(feature)).sum();
         let mean_bins = total_bins.checked_div(n_candidates).unwrap_or(0);
-        if self.params.one_pass_for(n_candidates, mean_bins, samples.len()) {
+        if self.params.one_pass_for(n_candidates, mean_bins, samples.len(), rayon::current_num_threads()) {
             self.fill_histograms_one_pass(histograms, &is_candidate, samples);
         } else {
             self.fill_histograms_per_feature(histograms, &is_candidate, samples);
@@ -739,6 +758,7 @@ mod tests {
         wide_features: usize,
         few_bins: usize,
         one_pass_samples: usize,
+        one_pass_threads: usize,
         parallel: bool,
     ) -> TreeParams {
         TreeParams {
@@ -752,6 +772,7 @@ mod tests {
             wide_features,
             few_bins,
             one_pass_samples,
+            one_pass_threads,
             parallel,
         }
     }
@@ -772,9 +793,9 @@ mod tests {
         } else {
             Targets::values(y)
         };
-        let (wide_features, few_bins, one_pass_samples) =
-            if one_pass { (0, usize::MAX, 0) } else { (usize::MAX, 0, usize::MAX) };
-        let params = params_for(x.ncols(), wide_features, few_bins, one_pass_samples, parallel);
+        let (wide_features, few_bins, one_pass_samples, one_pass_threads) =
+            if one_pass { (0, usize::MAX, 0, usize::MAX) } else { (usize::MAX, 0, usize::MAX, 0) };
+        let params = params_for(x.ncols(), wide_features, few_bins, one_pass_samples, one_pass_threads, parallel);
         grow_tree(&binned, &targets, None, &params, Rng::new(0, 0))
     }
 
@@ -804,12 +825,13 @@ mod tests {
     }
 
     #[test]
-    fn one_pass_is_chosen_by_features_bins_and_samples() {
-        let params = params_for(64, WIDE_FEATURES, FEW_BINS, ONE_PASS_SAMPLES, false);
-        let (n, bins, samples) = (WIDE_FEATURES, FEW_BINS, ONE_PASS_SAMPLES);
-        assert!(params.one_pass_for(n, bins, samples), "at all three thresholds the one pass is taken");
-        assert!(!params.one_pass_for(n - 1, bins, samples), "one fewer feature stays per-feature");
-        assert!(!params.one_pass_for(n, bins + 1, samples), "one more bin per feature stays per-feature");
-        assert!(!params.one_pass_for(n, bins, samples - 1), "one fewer sample stays per-feature");
+    fn one_pass_is_chosen_by_features_bins_samples_and_threads() {
+        let params = params_for(64, WIDE_FEATURES, FEW_BINS, ONE_PASS_SAMPLES, ONE_PASS_THREADS, false);
+        let (n, bins, samples, threads) = (WIDE_FEATURES, FEW_BINS, ONE_PASS_SAMPLES, ONE_PASS_THREADS);
+        assert!(params.one_pass_for(n, bins, samples, threads), "at all four thresholds the one pass is taken");
+        assert!(!params.one_pass_for(n - 1, bins, samples, threads), "one fewer feature stays per-feature");
+        assert!(!params.one_pass_for(n, bins + 1, samples, threads), "one more bin per feature stays per-feature");
+        assert!(!params.one_pass_for(n, bins, samples - 1, threads), "one fewer sample stays per-feature");
+        assert!(!params.one_pass_for(n, bins, samples, threads + 1), "one more thread stays per-feature");
     }
 }

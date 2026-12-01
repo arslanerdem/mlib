@@ -201,17 +201,18 @@ src/
 
 ## Speed
 
-Measured against scikit-learn 1.9.1 on a 10-core machine, with 100 trees
-or boosting rounds and the same data and settings for both. The numbers
-are how many times faster mlib is; 1.0 means the same speed.
+Measured 2026-12-01 against scikit-learn 1.9.1 on a 10-core machine,
+with 100 trees or boosting rounds and the same data and settings for
+both. The numbers are how many times faster mlib is; 1.0 means the
+same speed.
 
 | Dataset (train rows × features) | Forest fit | Forest predict | Boosting fit | Boosting predict |
 |---|---|---|---|---|
-| California housing (16,512 × 8) | 3.7× | 4.5× | 4.8× | 6.4× |
-| Friedman #1 (80,000 × 10) | 5.0× | 3.0× | 2.0× | 4.9× |
-| Synthetic (80,000 × 20) | 10.4× | 2.0× | 2.0× | 4.6× |
-| Covertype (464,809 × 54, 7 classes) | 2.7× | 1.7× | 1.6–2.2× | 4.2× |
-| Synthetic (800,000 × 20) | 12.7× | 2.3× | 0.9–1.7× | 3.6× |
+| California housing (16,512 × 8) | 3.8× | 4.4× | 7.6× | 6.7× |
+| Friedman #1 (80,000 × 10) | 4.5× | 3.3× | 3.9× | 4.4× |
+| Synthetic (80,000 × 20) | 10.1× | 2.3× | 2.7× | 4.6× |
+| Covertype (464,809 × 54, 7 classes) | 2.5× | 1.6× | 1.6–2.2× | 3.7× |
+| Synthetic (800,000 × 20) | 12.9× | 2.6× | 0.9–1.7× | 2.8× |
 
 Forest scores are within 0.003 of scikit-learn's and boosting scores
 within 0.001 or better. Boosting is compared with scikit-learn's

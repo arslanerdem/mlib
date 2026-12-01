@@ -171,6 +171,32 @@ fn large_data_gives_the_same_model_as_one_thread_would() {
     assert_eq!(many_threads, one_thread);
 }
 
+/// Wide, low-cardinality data: 40 binary features, the class set by
+/// the first three. With enough rows the root node is big and wide
+/// enough for the one-pass histogram fill on one thread.
+fn wide_binary(n: usize, seed: u64) -> EncodedData {
+    let mut rng = Rng::new(seed, 0);
+    let x = Array2::from_shape_fn((n, 40), |_| (rng.next_u64() % 2) as f64);
+    let y = Array2::from_shape_fn((n, 1), |(i, _)| ((x[[i, 0]] + x[[i, 1]] + x[[i, 2]]) > 1.0) as u8 as f64);
+    EncodedData::new(x, y).unwrap()
+}
+
+#[test]
+fn wide_data_gives_the_same_model_on_any_core_count() {
+    // On one thread the root node's histograms are filled in one pass
+    // over the rows; on several threads each feature is filled on its
+    // own, in parallel. The choice is speed only: the saved model
+    // must come out byte-identical either way.
+    let data = wide_binary(160_000, 1);
+    let spec = GradientBoostingSpec::new().n_rounds(2).build().unwrap();
+    let saved = |threads: usize| {
+        let fitted =
+            rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap().install(|| spec.fit(&data).unwrap());
+        serde_json::to_string(&fitted).unwrap()
+    };
+    assert_eq!(saved(1), saved(4));
+}
+
 #[test]
 fn zero_weight_rows_are_ignored() {
     // Flip the labels of half the rows, then give those rows zero weight.

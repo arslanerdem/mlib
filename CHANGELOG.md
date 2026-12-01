@@ -4,6 +4,19 @@ What changed in each release, written for someone using the library.
 The record starts at 0.1.0; versions 0.0.1 to 0.0.3 were early
 snapshots published while the design settled.
 
+## 0.1.5 — not yet released
+
+- **Wide-data boosting is faster on many-core machines.** When a
+  node's features are mostly low-cardinality, the tree builder can
+  fill every feature's histogram in one pass over the rows instead
+  of one feature at a time. That pays on a machine with a core or
+  two, but with many cores filling one feature at a time — in
+  parallel — is faster, and the automatic choice was taking the
+  one pass anyway (up to about a fifth slower on wide data in the
+  worst case measured). The one pass is now taken only when the
+  fit runs on at most two threads. Same models, bit for bit; only
+  the fit time changes.
+
 ## 0.1.4 — 2026-11-30
 
 - **The forest can skip features that cannot split.** The new

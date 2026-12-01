@@ -6,7 +6,7 @@ mod grow;
 mod histogram;
 
 pub(crate) use binning::BinnedFeatures;
-pub(crate) use grow::{grow_tree, TreeParams, FEW_BINS, ONE_PASS_SAMPLES, WIDE_FEATURES};
+pub(crate) use grow::{grow_tree, TreeParams, FEW_BINS, ONE_PASS_SAMPLES, ONE_PASS_THREADS, WIDE_FEATURES};
 pub(crate) use histogram::Targets;
 
 use crate::encoded::EncodedData;
