@@ -4,7 +4,7 @@ What changed in each release, written for someone using the library.
 The record starts at 0.1.0; versions 0.0.1 to 0.0.3 were early
 snapshots published while the design settled.
 
-## 0.1.5 — not yet released
+## 0.1.5 — 2026-12-01
 
 - **Wide-data boosting is faster on many-core machines.** When a
   node's features are mostly low-cardinality, the tree builder can
