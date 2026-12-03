@@ -104,7 +104,7 @@ pub use ndarray;
 
 pub use boosting::{FittedGradientBoosting, GradientBoostingSpec, ValidGradientBoostingSpec};
 pub use classes::ClassWeight;
-pub use encoded::{EncodedData, Feature};
+pub use encoded::{EncodedData, Feature, FeatureKind};
 pub use error::{Error, Result};
 pub use forest::{FittedRandomForest, MaxFeatures, RandomForestSpec, ValidRandomForestSpec};
 pub use importance::{
@@ -147,7 +147,7 @@ pub mod prelude {
         random_search, random_search_pipeline, recall_score, roc_auc_score, root_mean_squared_error, save, scorer,
         train_test_split, train_test_split_shuffled, AnyEstimator, CategoricalFill, CategoricalImputer, Chain,
         ClassWeight, Column, ColumnTransformer, CrossValidationResult, DataType, EncodedData, Error, Estimator,
-        Feature, FittedGradientBoosting, FittedLinearModel, FittedPipeline, FittedRandomForest, Folds,
+        Feature, FeatureKind, FittedGradientBoosting, FittedLinearModel, FittedPipeline, FittedRandomForest, Folds,
         GradientBoostingSpec, GridSearchResult, GroupKFold, HandleUnknown, ImputeStrategy, Imputer, KFold, Label,
         LinearModelSpec, MaxFeatures, ModelData, ModelSpec, Node, OneHotEncoder, ParamDistribution, ParamDistributions,
         ParamGrid, ParamValue, Params, PermutationImportance, Pipeline, Predictor, RandomForestSpec, Remainder,

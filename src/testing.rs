@@ -6,7 +6,6 @@ use crate::encoded::{EncodedData, Feature};
 use crate::table::{Column, Table};
 use crate::traits::{Estimator, ParamValue, Predictor, Transformer};
 use ndarray::Array2;
-
 /// A small, learnable dataset: two features, and a 0/1 target that
 /// depends on the first. Works for classifiers and regressors alike.
 fn toy_data(n_rows: usize) -> EncodedData {
@@ -24,6 +23,9 @@ fn toy_data(n_rows: usize) -> EncodedData {
 ///   and predict a number for a row that has one.
 /// - Fitting twice on the same data gives identical predictions.
 /// - Predictions come one per row; the wrong number of features → `Err`.
+/// - A categorical feature (its values are category codes) → fit and
+///   predict must succeed, and two fits must agree, when the estimator
+///   says it [`accepts_categorical`](Estimator::accepts_categorical).
 ///
 /// ```
 /// use mlib::prelude::*;
@@ -70,6 +72,37 @@ pub fn check_estimator<E: Estimator>(spec: &E) {
 
     let score = first.score(&data).expect("score must succeed on the training data");
     assert!(score.is_finite(), "score must be a finite number");
+
+    if spec.accepts_categorical() {
+        let categorical = toy_categorical_data();
+        let fitted =
+            spec.fit(&categorical).expect("fit must succeed on a categorical feature, as accepts_categorical promises");
+        assert!(fitted.accepts_categorical(), "a model fitted on categories must predict for them too");
+        let predictions = fitted.predict(&categorical).expect("predict must succeed on a categorical feature");
+        assert!(predictions.iter().all(|value| value.is_finite()), "every row must get a prediction");
+        // Two fits on the same categorical data agree. (That a fit
+        // does not depend on the number of threads is checked for the
+        // built-in models in their own tests; a generic estimator
+        // cannot be moved across threads here.)
+        let again = spec.fit(&categorical).expect("fit must succeed a second time");
+        assert_eq!(predictions, again.predict(&categorical).unwrap(), "two categorical fits must agree");
+    }
+}
+
+/// A small dataset with one categorical feature (four groups, held as
+/// codes) and one numeric feature; the 0/1 target follows the group.
+/// Works for classifiers and regressors alike.
+fn toy_categorical_data() -> EncodedData {
+    let n_rows = 60;
+    let x = Array2::from_shape_fn((n_rows, 2), |(i, j)| if j == 0 { (i % 4) as f64 } else { (i * 7 % 5) as f64 });
+    let y = Array2::from_shape_fn((n_rows, 1), |(i, _)| if matches!(i % 4, 0 | 2) { 1.0 } else { 0.0 });
+    let features = vec![
+        Feature::categorical("group", vec!["a".into(), "b".into(), "c".into(), "d".into()]),
+        Feature::numeric("size"),
+    ];
+    let mut data = EncodedData::new(x, y).expect("toy categorical data is well-formed");
+    data.features = features;
+    data
 }
 
 /// A small table with one column of each common kind and no missing values.

@@ -68,6 +68,21 @@ fn fitted_pipelines(table: &Table) -> Vec<(&'static str, FittedPipeline, ModelSp
         |model: Box<dyn AnyEstimator>, targets: &[&str]| fit_after(preprocessing_that_leaves_holes(), model, targets);
     let fit_target_ordered =
         |model: Box<dyn AnyEstimator>, targets: &[&str]| fit_after(preprocessing_target_ordered(), model, targets);
+    // No preprocessing at all: sex and embarked stay Categorical
+    // columns and the trees split on sets of their categories.
+    let categorical_table = table.with_categorical(&["sex", "embarked"]).unwrap();
+    let fit_categorical = |model: Box<dyn AnyEstimator>, targets: &[&str]| {
+        let spec = ModelSpec::new(&inputs, targets);
+        let pipe = Pipeline::new(vec![], model);
+        (pipe.fit(&ModelData::new(&categorical_table, spec.clone()).unwrap()).unwrap(), spec)
+    };
+    // The same, predicting the three-class pclass from the rest:
+    // a multi-class forest splitting on categories (phase 2).
+    let fit_categorical_pclass = |model: Box<dyn AnyEstimator>| {
+        let spec = ModelSpec::new(&["sex", "age", "fare", "embarked"], &["pclass"]);
+        let pipe = Pipeline::new(vec![], model);
+        (pipe.fit(&ModelData::new(&categorical_table, spec.clone()).unwrap()).unwrap(), spec)
+    };
     let forest = RandomForestSpec::new().n_trees(5).max_depth(Some(4)).seed(1).build().unwrap();
     let forest_skip_constant =
         RandomForestSpec::new().n_trees(5).max_depth(Some(4)).seed(1).skip_constant_features(true).build().unwrap();
@@ -84,6 +99,11 @@ fn fitted_pipelines(table: &Table) -> Vec<(&'static str, FittedPipeline, ModelSp
     let boosting_two_class_targets = GradientBoostingSpec::new().n_rounds(5).max_depth(Some(3)).build().unwrap();
     let boosting_with_holes =
         GradientBoostingSpec::new().n_rounds(10).max_depth(Some(3)).min_samples_leaf(5).build().unwrap();
+    let boosting_categorical = GradientBoostingSpec::new().n_rounds(5).max_depth(Some(3)).build().unwrap();
+    // Multi-output trees on the three-class pclass, splitting on
+    // categories (phase 3).
+    let boosting_multi_output =
+        GradientBoostingSpec::new().n_rounds(5).max_depth(Some(3)).multi_output_trees(true).build().unwrap();
     let linear = LinearModelSpec::new().l2_regularization(1.0).build().unwrap();
     let linear_two_targets = LinearModelSpec::regressor().build().unwrap();
     let linear_l1 = LinearModelSpec::new().l1_regularization(5.0).build().unwrap();
@@ -101,8 +121,12 @@ fn fitted_pipelines(table: &Table) -> Vec<(&'static str, FittedPipeline, ModelSp
         named("linear_l1_classifier", fit(Box::new(linear_l1), &["survived"])),
         named("forest_missing_values", fit_with_holes(Box::new(forest.clone()), &["survived"])),
         named("boosting_missing_values", fit_with_holes(Box::new(boosting_with_holes), &["survived"])),
-        named("forest_target_ordered", fit_target_ordered(Box::new(forest), &["survived"])),
+        named("forest_target_ordered", fit_target_ordered(Box::new(forest.clone()), &["survived"])),
         named("forest_skip_constant", fit(Box::new(forest_skip_constant), &["survived"])),
+        named("forest_categorical", fit_categorical(Box::new(forest.clone()), &["survived"])),
+        named("forest_categorical_multi_class", fit_categorical_pclass(Box::new(forest.clone()))),
+        named("boosting_categorical", fit_categorical(Box::new(boosting_categorical), &["survived"])),
+        named("boosting_multi_output", fit_categorical_pclass(Box::new(boosting_multi_output))),
     ]
 }
 

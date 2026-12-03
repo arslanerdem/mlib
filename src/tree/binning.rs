@@ -36,11 +36,31 @@ pub struct BinnedFeatures {
 type BinnedFeature = (Vec<u8>, Vec<f64>, Option<u8>);
 
 impl BinnedFeatures {
-    pub fn new(x: &Array2<f64>) -> BinnedFeatures {
+    /// Bin the features, with the categorical ones binned by code:
+    /// `categorical[feature]` is the feature's category count, and
+    /// its bin for a row is the row's code itself (missing values
+    /// take the bin after the last code). A feature with no entry —
+    /// or an entry past the end of the list — is binned by value as
+    /// usual. The caller has already checked that the codes are in
+    /// range and that codes plus a missing bin fit in 256 bins
+    /// (`categorical_counts`); a value outside the codes saturates
+    /// into the nearest bin rather than panicking.
+    pub fn with_categorical(x: &Array2<f64>, categorical: &[Option<usize>]) -> BinnedFeatures {
         let binned: Vec<BinnedFeature> = (0..x.ncols())
             .into_par_iter()
             .map(|feature| {
                 let values = x.column(feature).to_vec();
+                if let Some(&Some(n_categories)) = categorical.get(feature) {
+                    let has_missing = values.iter().any(|value| value.is_nan());
+                    // The caller checked codes plus a missing bin fit in 256 bins.
+                    let missing_code = u8::try_from(n_categories).unwrap_or(u8::MAX);
+                    let missing_bin = has_missing.then_some(missing_code);
+                    let bin_of = |&value: &f64| if value.is_nan() { missing_code } else { value as u8 };
+                    let bins = values.iter().map(bin_of).collect();
+                    // The upper edge of bin b sits between code b and code b + 1.
+                    let thresholds = (0..n_categories.saturating_sub(1)).map(|bin| bin as f64 + 0.5).collect();
+                    return (bins, thresholds, missing_bin);
+                }
                 if !values.iter().any(|value| value.is_nan()) {
                     let thresholds = cut_points(&values, MAX_BINS);
                     let bin_of = |&value: &f64| thresholds.partition_point(|&t| t < value) as u8;

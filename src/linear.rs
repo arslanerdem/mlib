@@ -216,6 +216,15 @@ impl Estimator for ValidLinearModelSpec {
     fn fit(&self, data: &EncodedData) -> Result<FittedLinearModel> {
         let spec = &self.spec;
         tree::check_training_data(data, false)?;
+        // Category codes are not numbers a line can use: reading them
+        // as numbers would be silent ordinal encoding. (Through a
+        // pipeline this never arises — the column is refused earlier.)
+        if let Some(feature) = data.features.iter().find(|feature| feature.is_categorical()) {
+            return Err(Error::InvalidData(format!(
+                "feature '{}' holds category codes, which a linear model cannot use — encode it (OneHotEncoder, or TargetOrderedEncoder for many categories)",
+                feature.display_name()
+            )));
+        }
         // Each target's scores are fitted with that target's own weights.
         let weights = classes::weights_per_target(&spec.class_weight, data)?;
         let Wanted { values: wanted, groups, classes, classes_per_target } = Wanted::new(spec.task, data)?;

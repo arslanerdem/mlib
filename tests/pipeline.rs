@@ -108,7 +108,8 @@ fn save_and_load_round_trip_predicts_identically() {
 
     // An unknown format version is rejected outright.
     let text = std::fs::read_to_string(path).unwrap();
-    std::fs::write(path, text.replacen("\"format_version\":1", "\"format_version\":99", 1)).unwrap();
+    let current = format!("\"format_version\":{}", mlib::FORMAT_VERSION);
+    std::fs::write(path, text.replacen(&current, "\"format_version\":99", 1)).unwrap();
     assert!(matches!(load(path), Err(Error::UnsupportedVersion { version: 99, .. })));
 
     std::fs::remove_file(path).unwrap();

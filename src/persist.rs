@@ -4,8 +4,8 @@
 //! the fitted model, the column spec, the input schema and the versions —
 //! never a bare weight blob. Loading runs no code from the file.
 //!
-//! **The promise:** a file saved by any 0.1.x release loads, and predicts
-//! the same, in every later 0.1.x release. To keep it:
+//! **The promise:** a file saved by any release loads, and predicts
+//! the same, in every later release. To keep it:
 //!
 //! - a field added to anything that is saved gets `#[serde(default)]`,
 //!   so older files without it still load;
@@ -13,8 +13,10 @@
 //!   written into the file);
 //! - `tests/saved_models.rs` loads a file from every past release.
 //!
-//! A change that cannot follow these rules raises `FORMAT_VERSION` and
-//! waits for the next minor release (0.2.0). A file from a *newer* layout
+//! A change that an older release would misread rather than refuse
+//! raises `FORMAT_VERSION`: this release writes 2 (categorical
+//! splits arrived, and a 0.1.x release would silently read one as a
+//! threshold split) and reads 1 and 2. A file from a *newer* layout
 //! is refused with `Error::UnsupportedVersion` rather than misread.
 
 use crate::error::{Error, Result};
@@ -26,8 +28,9 @@ use std::fs::File;
 use std::io::{BufWriter, Write};
 
 /// The layout this release writes. It reads this layout and every older
-/// one. Raised only when a change cannot keep older files loading.
-pub const FORMAT_VERSION: u32 = 1;
+/// one. Raised only when a change cannot keep older files loading —
+/// or would let an older release misread a newer file.
+pub const FORMAT_VERSION: u32 = 2;
 
 /// Everything a saved file holds, as [`load`] returns it.
 #[derive(Debug, Serialize, Deserialize)]

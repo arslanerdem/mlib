@@ -182,6 +182,17 @@ pub trait Estimator {
     fn accepts_missing(&self) -> bool {
         false
     }
+
+    /// Whether the model can learn from categorical features, whose
+    /// values in `x` are category codes (see
+    /// [`Feature::categorical`](crate::Feature::categorical)). A
+    /// pipeline asks this: if true, a Categorical column reaches the
+    /// model as codes; if false (the default) it is an error that says
+    /// to encode it. The forest and gradient boosting say true — they
+    /// split on sets of categories natively.
+    fn accepts_categorical(&self) -> bool {
+        false
+    }
 }
 
 /// A type-erased estimator: the form a `Pipeline` holds. Every `Clone`
@@ -205,6 +216,8 @@ pub trait AnyEstimator: sealed::Sealed {
     fn set_param_boxed(&mut self, name: &str, value: &ParamValue) -> Result<()>;
     /// Like [`Estimator::accepts_missing`].
     fn accepts_missing_boxed(&self) -> bool;
+    /// Like [`Estimator::accepts_categorical`].
+    fn accepts_categorical_boxed(&self) -> bool;
     /// A copy of the estimator, behind a box.
     fn clone_box(&self) -> Box<dyn AnyEstimator>;
 }
@@ -230,6 +243,10 @@ where
 
     fn accepts_missing_boxed(&self) -> bool {
         self.accepts_missing()
+    }
+
+    fn accepts_categorical_boxed(&self) -> bool {
+        self.accepts_categorical()
     }
 
     fn clone_box(&self) -> Box<dyn AnyEstimator> {
@@ -298,6 +315,13 @@ pub trait Predictor: Debug {
     /// arrive as `NaN` in `x`. A fitted pipeline asks this, as an
     /// unfitted one asks [`Estimator::accepts_missing`].
     fn accepts_missing(&self) -> bool {
+        false
+    }
+
+    /// Whether the model can predict for categorical features, whose
+    /// values in `x` are category codes. A fitted pipeline asks this,
+    /// as an unfitted one asks [`Estimator::accepts_categorical`].
+    fn accepts_categorical(&self) -> bool {
         false
     }
 }

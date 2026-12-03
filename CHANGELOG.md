@@ -4,6 +4,38 @@ What changed in each release, written for someone using the library.
 The record starts at 0.1.0; versions 0.0.1 to 0.0.3 were early
 snapshots published while the design settled.
 
+## 0.2.0 — 2026-12-03
+
+- **The trees split on categories directly.** A `Categorical`
+  column can now go into a random forest or gradient boosting
+  with no encoder in front of it: each split tests whether a
+  row's category is in a chosen set, and the search finds the
+  best set exactly (for regression and two-class targets, which
+  covers every boosting tree). A category never seen in training
+  is treated as a missing value, and the same categories in a
+  different dictionary order predict the same. Two settings come
+  with it: `max_categories` (default 256) caps how many
+  categories a column may have before the fit refuses and points
+  at the encoders, and `Node` gained a `CategorySplit` variant
+  for reading a fitted tree node by node. A forest with several
+  classes or several targets orders the categories once per class
+  (or target) and takes the best split over those orderings.
+  Saved models move to
+  format version 2: every 0.1.x file still loads and predicts
+  the same, and 0.1.x releases refuse the new files rather than
+  misread them.
+- **Boosting can grow one tree per target instead of one per
+  class.** The new `multi_output_trees` setting on
+  `GradientBoostingSpec` (off by default) makes each round grow a
+  single tree whose leaves hold a correction for every class of
+  the target at once. On a many-class problem a round is then one
+  tree instead of one per class — faster to fit, though the
+  splits must serve every class at once, so more rounds may be
+  needed for the same quality. With the setting off, fits are
+  bit-identical to before. A model fitted with it stores its
+  trees per target; `tree(score, round)` panics for such a model
+  (there is no tree for one score) — `trees()` reads them.
+
 ## 0.1.5 — 2026-12-01
 
 - **Wide-data boosting is faster on many-core machines.** When a

@@ -13,6 +13,12 @@
 //! - Several class targets: each target has its scores as above, and
 //!   they are learned side by side in the same rounds.
 //!
+//! With `multi_output_trees`, a round instead grows one tree per
+//! target whose leaves hold a value for every score of the target:
+//! for a target with several classes that is one tree where there
+//! would be one per class. Each round is cheaper, but its splits
+//! must serve every class at once.
+//!
 //! Four optional guards against overfitting:
 //!
 //! - `subsample` grows each round's trees on a random part of the rows;
@@ -113,12 +119,33 @@ pub struct GradientBoostingSpec {
     /// Default `ClassWeight::None` (all the same).
     #[serde(default)]
     pub class_weight: ClassWeight,
+    /// The most categories a categorical feature may have for the
+    /// trees to split on it natively. A feature with more is refused
+    /// at fit time — encode it instead. Must be between 2 and 256.
+    /// Default 256 (the bin limit).
+    #[serde(default = "max_categories_default")]
+    pub max_categories: usize,
+    /// Grow one tree per target per round whose leaves hold a value
+    /// for every score of the target, instead of one tree per score.
+    /// For a target with several classes that is one tree where there
+    /// would be one per class: each round is cheaper, but its splits
+    /// must serve every class at once, so more rounds may be needed
+    /// for the same quality. A target with a single score (regression,
+    /// two classes) grows one tree per round either way. Default
+    /// false (one tree per score, as before).
+    #[serde(default)]
+    pub multi_output_trees: bool,
 }
 
 /// The value of a fraction that leaves nothing out: what a spec saved
 /// before `feature_fraction` existed should load with.
 fn all() -> f64 {
     1.0
+}
+
+/// What a spec saved before `max_categories` existed should load with.
+fn max_categories_default() -> usize {
+    tree::MAX_BINS
 }
 
 impl Default for GradientBoostingSpec {
@@ -136,6 +163,8 @@ impl Default for GradientBoostingSpec {
             validation_fraction: 0.1,
             seed: 0,
             class_weight: ClassWeight::None,
+            max_categories: max_categories_default(),
+            multi_output_trees: false,
         }
     }
 }
@@ -229,6 +258,45 @@ impl GradientBoostingSpec {
         self
     }
 
+    /// The most categories a categorical feature may have for the
+    /// trees to split on it natively. A feature with more is refused
+    /// at fit time — encode it instead (`TargetOrderedEncoder` is
+    /// built for many categories). Must be between 2 and 256.
+    ///
+    /// ```
+    /// use mlib::prelude::*;
+    ///
+    /// let spec = GradientBoostingSpec::default().max_categories(64).build()?;
+    /// assert_eq!(spec.spec().max_categories, 64);
+    /// assert!(GradientBoostingSpec::default().max_categories(1).build().is_err());
+    /// assert!(GradientBoostingSpec::default().max_categories(257).build().is_err());
+    /// # Ok::<(), Error>(())
+    /// ```
+    pub fn max_categories(mut self, n: usize) -> GradientBoostingSpec {
+        self.max_categories = n;
+        self
+    }
+
+    /// Grow one tree per target per round with a value for every
+    /// score in each leaf, instead of one tree per score. For a
+    /// target with several classes a round is then one tree instead
+    /// of one per class — cheaper, but the splits must serve every
+    /// class at once, so more rounds may be needed for the same
+    /// quality.
+    ///
+    /// ```
+    /// use mlib::prelude::*;
+    ///
+    /// let spec = GradientBoostingSpec::default().multi_output_trees(true).build()?;
+    /// assert!(spec.spec().multi_output_trees);
+    /// assert!(!GradientBoostingSpec::default().multi_output_trees);
+    /// # Ok::<(), Error>(())
+    /// ```
+    pub fn multi_output_trees(mut self, multi: bool) -> GradientBoostingSpec {
+        self.multi_output_trees = multi;
+        self
+    }
+
     /// Validate the hyper-parameters. Only a validated spec can be fitted.
     pub fn build(&self) -> Result<ValidGradientBoostingSpec> {
         let invalid = |message: &str| Err(Error::InvalidSpec(message.to_string()));
@@ -259,6 +327,9 @@ impl GradientBoostingSpec {
         }
         if !(self.validation_fraction > 0.0 && self.validation_fraction < 1.0) {
             return invalid("validation_fraction must be between 0 and 1");
+        }
+        if !(2..=tree::MAX_BINS).contains(&self.max_categories) {
+            return invalid("max_categories must be between 2 and 256");
         }
         Ok(ValidGradientBoostingSpec { spec: self.clone() })
     }
@@ -303,6 +374,7 @@ impl Estimator for ValidGradientBoostingSpec {
     fn fit(&self, data: &EncodedData) -> Result<FittedGradientBoosting> {
         let spec = &self.spec;
         tree::check_training_data(data, true)?;
+        let categorical = tree::categorical_counts(data, spec.max_categories)?;
         let n_rows = data.num_rows();
         // Each target's scores are fitted with that target's own weights.
         let weights = classes::weights_per_target(&spec.class_weight, data)?;
@@ -356,7 +428,7 @@ impl Estimator for ValidGradientBoostingSpec {
             .collect();
         let mut scores: Vec<Vec<f64>> = initial_scores.iter().map(|&score| vec![score; n_rows]).collect();
 
-        let binned = BinnedFeatures::new(&data.x);
+        let binned = BinnedFeatures::with_categorical(&data.x, &categorical);
         let all_features: Vec<usize> = (0..data.num_features()).collect();
         // Rounded up, so that a small fraction of a few features still keeps one.
         let n_features_per_round = (spec.feature_fraction * all_features.len() as f64).ceil() as usize;
@@ -372,12 +444,19 @@ impl Estimator for ValidGradientBoostingSpec {
             few_bins: FEW_BINS,
             one_pass_samples: ONE_PASS_SAMPLES,
             one_pass_threads: ONE_PASS_THREADS,
+            categorical_features: categorical.iter().map(Option::is_some).collect(),
             parallel: true,
         };
 
         let mut trees: Vec<Vec<Tree>> = vec![Vec::new(); wanted.len()];
         // `gains[s]` holds, round after round, each feature's gain in score `s`'s tree.
         let mut gains: Vec<Vec<Vec<f64>>> = vec![Vec::new(); wanted.len()];
+        // With `multi_output_trees`, one tree per target per round
+        // instead: `trees_by_target[t]` holds target `t`'s trees, and
+        // `gains_by_target[t]` their gains. Exactly one layout is
+        // filled; the other stays empty.
+        let mut trees_by_target: Vec<Vec<Tree>> = vec![Vec::new(); groups.len()];
+        let mut gains_by_target: Vec<Vec<Vec<f64>>> = vec![Vec::new(); groups.len()];
         let mut validation_losses = Vec::new();
         let mut best_round = 0;
         for round in 0..spec.n_rounds {
@@ -410,28 +489,63 @@ impl Estimator for ValidGradientBoostingSpec {
                 params.features = shuffled;
             }
 
-            // One tree per score. They do not depend on each other, so
-            // they are grown in parallel.
-            let grown: Vec<(Tree, Vec<f64>)> = (0..wanted.len())
-                .into_par_iter()
-                .map(|s| {
-                    let round_weights = &round_weights[target_of_score[s]];
-                    let (corrections, weights) = newton_steps(spec.task, &wanted[s], &expected[s], round_weights);
-                    let targets = Targets::single(corrections);
-                    // The tree itself draws nothing at random: it uses every row and feature it is given.
-                    let (mut tree, gains) = tree::grow_tree(&binned, &targets, Some(&weights), &params, Rng::new(0, 0));
-                    tree.leaf_values.iter_mut().for_each(|value| *value *= spec.learning_rate);
-                    (tree, gains)
-                })
-                .collect();
+            if spec.multi_output_trees {
+                // One tree per target, holding every score of the
+                // target in each leaf. The targets' trees do not
+                // depend on each other, so they are grown in parallel.
+                let grown: Vec<(Tree, Vec<f64>)> = groups
+                    .par_iter()
+                    .enumerate()
+                    .map(|(target, group)| {
+                        let targets =
+                            gradients_and_hessians(spec.task, &wanted[group.clone()], &expected[group.clone()]);
+                        // The tree itself draws nothing at random: it uses every row and feature it is given.
+                        let (mut tree, gains) =
+                            tree::grow_tree(&binned, &targets, Some(&round_weights[target]), &params, Rng::new(0, 0));
+                        tree.leaf_values.iter_mut().for_each(|value| *value *= spec.learning_rate);
+                        (tree, gains)
+                    })
+                    .collect();
 
-            for (s, (tree, tree_gains)) in grown.into_iter().enumerate() {
-                let corrections = tree::sum_tree_predictions(std::slice::from_ref(&tree), &data.x);
-                for (score, correction) in scores[s].iter_mut().zip(corrections) {
-                    *score += correction;
+                for (target, (tree, tree_gains)) in grown.into_iter().enumerate() {
+                    let group = &groups[target];
+                    let corrections = tree::sum_tree_predictions(std::slice::from_ref(&tree), &data.x);
+                    // The corrections come back [row][channel]; add
+                    // each channel to its score.
+                    let channels = group.len();
+                    for (channel, score) in group.clone().enumerate() {
+                        for (row, total) in scores[score].iter_mut().enumerate() {
+                            *total += corrections[row * channels + channel];
+                        }
+                    }
+                    trees_by_target[target].push(tree);
+                    gains_by_target[target].push(tree_gains);
                 }
-                trees[s].push(tree);
-                gains[s].push(tree_gains);
+            } else {
+                // One tree per score. They do not depend on each other, so
+                // they are grown in parallel.
+                let grown: Vec<(Tree, Vec<f64>)> = (0..wanted.len())
+                    .into_par_iter()
+                    .map(|s| {
+                        let round_weights = &round_weights[target_of_score[s]];
+                        let (corrections, weights) = newton_steps(spec.task, &wanted[s], &expected[s], round_weights);
+                        let targets = Targets::single(corrections);
+                        // The tree itself draws nothing at random: it uses every row and feature it is given.
+                        let (mut tree, gains) =
+                            tree::grow_tree(&binned, &targets, Some(&weights), &params, Rng::new(0, 0));
+                        tree.leaf_values.iter_mut().for_each(|value| *value *= spec.learning_rate);
+                        (tree, gains)
+                    })
+                    .collect();
+
+                for (s, (tree, tree_gains)) in grown.into_iter().enumerate() {
+                    let corrections = tree::sum_tree_predictions(std::slice::from_ref(&tree), &data.x);
+                    for (score, correction) in scores[s].iter_mut().zip(corrections) {
+                        *score += correction;
+                    }
+                    trees[s].push(tree);
+                    gains[s].push(tree_gains);
+                }
             }
 
             if let Some(patience) = spec.early_stopping_rounds {
@@ -450,11 +564,23 @@ impl Estimator for ValidGradientBoostingSpec {
             // Keep the model as it was after its best round.
             trees.iter_mut().for_each(|trees| trees.truncate(best_round + 1));
             gains.iter_mut().for_each(|gains| gains.truncate(best_round + 1));
+            trees_by_target.iter_mut().for_each(|trees| trees.truncate(best_round + 1));
+            gains_by_target.iter_mut().for_each(|gains| gains.truncate(best_round + 1));
         }
+
+        // Exactly one layout is kept: the empty one is dropped
+        // altogether, so a saved model says which it is by which
+        // field is present.
+        let (trees, trees_by_target, gains) = if spec.multi_output_trees {
+            (Vec::new(), trees_by_target, gains_by_target)
+        } else {
+            (trees, Vec::new(), gains)
+        };
 
         Ok(FittedGradientBoosting {
             task: spec.task,
             trees,
+            trees_by_target,
             initial_scores,
             classes,
             classes_per_target,
@@ -470,11 +596,17 @@ impl Estimator for ValidGradientBoostingSpec {
         true
     }
 
-    /// Parameters: `n_rounds`, `min_samples_leaf`, `seed` (Int);
-    /// `learning_rate`, `subsample`, `feature_fraction`,
-    /// `l2_regularization`, `validation_fraction` (Float);
-    /// `max_depth` and `early_stopping_rounds` (Int, or Text "none");
-    /// `class_weight` (Text "none" / "balanced").
+    /// Trees split on sets of categories natively.
+    fn accepts_categorical(&self) -> bool {
+        true
+    }
+
+    /// Parameters: `n_rounds`, `min_samples_leaf`, `seed`,
+    /// `max_categories` (Int); `learning_rate`, `subsample`,
+    /// `feature_fraction`, `l2_regularization`, `validation_fraction`
+    /// (Float); `max_depth` and `early_stopping_rounds` (Int, or Text
+    /// "none"); `class_weight` (Text "none" / "balanced");
+    /// `multi_output_trees` (Bool).
     fn set_param(&mut self, name: &str, value: &ParamValue) -> Result<()> {
         let invalid = || Error::InvalidSpec(format!("invalid value for {name}: {value:?}"));
         let as_count = || match value {
@@ -502,6 +634,11 @@ impl Estimator for ValidGradientBoostingSpec {
             "max_depth" => spec.max_depth = as_optional_count()?,
             "early_stopping_rounds" => spec.early_stopping_rounds = as_optional_count()?,
             "class_weight" => spec.class_weight = ClassWeight::from_param(value)?,
+            "max_categories" => spec.max_categories = as_count()?,
+            "multi_output_trees" => match value {
+                ParamValue::Bool(multi) => spec.multi_output_trees = *multi,
+                _ => return Err(invalid()),
+            },
             _ => return Err(Error::InvalidSpec(format!("unknown parameter: {name}"))),
         }
         *self = spec.build()?;
@@ -528,6 +665,9 @@ fn importances(task: Task, gains: &[Vec<Vec<f64>>], n_features: usize) -> Vec<f6
     }
 }
 
+/// Keeps the division safe when a probability rounds to exactly 0 or 1.
+const MIN_CURVATURE: f64 = 1e-12;
+
 /// The correction each row asks for, and how much the row counts when a
 /// tree averages the corrections in a leaf.
 ///
@@ -539,8 +679,6 @@ fn importances(task: Task, gains: &[Vec<Vec<f64>>], n_features: usize) -> Vec<f6
 /// row by its curvature makes a leaf's weighted average the Newton step
 /// for all its rows together.
 fn newton_steps(task: Task, wanted: &[f64], expected: &[f64], sample_weights: &[f64]) -> (Vec<f64>, Vec<f64>) {
-    // Keeps the division safe when a probability rounds to exactly 0 or 1.
-    const MIN_CURVATURE: f64 = 1e-12;
     let rows = wanted.par_iter().zip(expected).zip(sample_weights);
     rows.map(|((wanted, expected), sample_weight)| {
         let curvature = match task {
@@ -550,6 +688,33 @@ fn newton_steps(task: Task, wanted: &[f64], expected: &[f64], sample_weights: &[
         ((wanted - expected) / curvature, curvature * sample_weight)
     })
     .unzip()
+}
+
+/// The gradients and hessians of one target's scores, for a
+/// multi-output tree: the residual `wanted - expected` and the
+/// loss's curvature at each row, laid out `[row][channel]`. The
+/// tree sums them per bin and predicts their ratio — the Newton
+/// step of every score at once, where `newton_steps` pre-divides
+/// for a single score. `wanted` and `expected` are `[score][row]`
+/// for the scores of one target.
+fn gradients_and_hessians(task: Task, wanted: &[Vec<f64>], expected: &[Vec<f64>]) -> Targets {
+    let channels = wanted.len();
+    let n_rows = wanted[0].len();
+    let mut gradients = vec![0.0; n_rows * channels];
+    let mut hessians = vec![0.0; n_rows * channels];
+    let rows = gradients.par_chunks_mut(channels).zip(hessians.par_chunks_mut(channels)).enumerate();
+    rows.for_each(|(row, (gradients, hessians))| {
+        for channel in 0..channels {
+            let expected = expected[channel][row];
+            let curvature = match task {
+                Task::Regression => 1.0,
+                Task::Classification => (expected * (1.0 - expected)).max(MIN_CURVATURE),
+            };
+            gradients[channel] = wanted[channel][row] - expected;
+            hessians[channel] = curvature;
+        }
+    });
+    Targets::gradients(gradients, hessians, channels)
 }
 
 /// The model's loss on the held-out rows: mean squared error for
@@ -635,7 +800,17 @@ pub struct FittedGradientBoosting {
     /// they were grown. The learning rate is already folded into their
     /// leaf values. Regression has one score per target; a class target
     /// has one score for two classes, and one per class otherwise.
+    /// Empty in a model fitted with `multi_output_trees`, whose trees
+    /// are in `trees_by_target` instead: exactly one of the two is
+    /// non-empty.
     trees: Vec<Vec<Tree>>,
+    /// `trees_by_target[t]` are the trees of target `t` in a model
+    /// fitted with `multi_output_trees`, in the order they were
+    /// grown; each tree's leaves hold one value per score of the
+    /// target. Empty in a per-score model (and absent from files
+    /// saved before the setting existed).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    trees_by_target: Vec<Vec<Tree>>,
     initial_scores: Vec<f64>,
     classes: Vec<Label>,
     feature_importances: Vec<f64>,
@@ -659,24 +834,39 @@ impl FittedGradientBoosting {
     /// How many scores the model keeps: one per regression target; for
     /// a class target, one for two classes and one per class otherwise.
     pub fn n_scores(&self) -> usize {
-        self.trees.len()
+        self.initial_scores.len()
     }
 
-    /// How many rounds were run. Each round grew one tree per score.
+    /// How many rounds were run. Each round grew one tree per score
+    /// (or, with `multi_output_trees`, one tree per target).
     pub fn n_rounds(&self) -> usize {
-        self.trees[0].len()
+        // Exactly one layout is present.
+        match self.trees_by_target.first() {
+            Some(trees) => trees.len(),
+            None => self.trees[0].len(),
+        }
     }
 
     /// The tree grown for score `score` in round `round`, for inspection.
     /// Its leaf values already include the learning rate. Panics if
-    /// there is no such tree.
+    /// there is no such tree, and for a model fitted with
+    /// `multi_output_trees`: its trees hold every score of a target
+    /// at once, so there is no tree for one score — read them with
+    /// [`trees`](Self::trees) instead.
     pub fn tree(&self, score: usize, round: usize) -> &Tree {
+        assert!(
+            self.trees_by_target.is_empty(),
+            "this model was fitted with multi_output_trees: its trees hold every score of a target at once, so there is no tree for one score — use trees() to read them"
+        );
         &self.trees[score][round]
     }
 
-    /// All the trees: every round of the first score, then the next score.
+    /// All the trees: every round of the first score, then the next
+    /// score (or, with `multi_output_trees`, every round of the first
+    /// target, then the next target).
     pub fn trees(&self) -> impl Iterator<Item = &Tree> {
-        self.trees.iter().flatten()
+        let lists = if self.trees_by_target.is_empty() { &self.trees } else { &self.trees_by_target };
+        lists.iter().flatten()
     }
 
     /// The loss on the held-out rows after each round that was run:
@@ -721,17 +911,35 @@ impl FittedGradientBoosting {
     /// every tree's correction.
     fn scores(&self, data: &EncodedData) -> Result<Vec<Vec<f64>>> {
         tree::check_n_features(data, self.n_features)?;
-        let score = |(trees, initial): (&Vec<Tree>, &f64)| {
-            let mut totals = tree::sum_tree_predictions(trees, &data.x);
-            totals.iter_mut().for_each(|total| *total += initial);
-            totals
-        };
-        Ok(self.trees.iter().zip(&self.initial_scores).map(score).collect())
+        if self.trees_by_target.is_empty() {
+            let score = |(trees, initial): (&Vec<Tree>, &f64)| {
+                let mut totals = tree::sum_tree_predictions(trees, &data.x);
+                totals.iter_mut().for_each(|total| *total += initial);
+                totals
+            };
+            return Ok(self.trees.iter().zip(&self.initial_scores).map(score).collect());
+        }
+        // Multi-output: each target's trees predict all of the
+        // target's scores at once, [row][channel]; scatter each
+        // channel into its score.
+        let groups = self.score_groups();
+        let n_rows = data.num_rows();
+        let mut scores: Vec<Vec<f64>> = self.initial_scores.iter().map(|&initial| vec![initial; n_rows]).collect();
+        for (trees, group) in self.trees_by_target.iter().zip(&groups) {
+            let corrections = tree::sum_tree_predictions(trees, &data.x);
+            let channels = group.len();
+            for (channel, score) in group.clone().enumerate() {
+                for (row, total) in scores[score].iter_mut().enumerate() {
+                    *total += corrections[row * channels + channel];
+                }
+            }
+        }
+        Ok(scores)
     }
 
     /// Which scores belong to which target.
     fn score_groups(&self) -> Vec<Range<usize>> {
-        scores::score_groups(self.task, self.trees.len(), &self.classes_per_target)
+        scores::score_groups(self.task, self.initial_scores.len(), &self.classes_per_target)
     }
 
     /// Features with their importance, most important first.
@@ -767,6 +975,10 @@ impl Predictor for FittedGradientBoosting {
     }
 
     fn accepts_missing(&self) -> bool {
+        true
+    }
+
+    fn accepts_categorical(&self) -> bool {
         true
     }
 

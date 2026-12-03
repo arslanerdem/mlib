@@ -436,3 +436,189 @@ fn feature_fraction_and_l2_are_validated_and_reachable_by_name() {
     let model = GradientBoostingSpec::new().feature_fraction(0.6).l2_regularization(1.0).build().unwrap();
     assert!(model.fit(&data).unwrap().score(&data).unwrap() > 0.9);
 }
+
+/// Three-class data with one categorical feature: the class is the
+/// category code modulo 3, so each class owns a non-contiguous set
+/// of codes ({0, 3, 6}, {1, 4, 7}, {2, 5, 8}).
+fn categorical_three_classes(n: usize, seed: u64) -> EncodedData {
+    let mut rng = Rng::new(seed, 0);
+    let codes: Vec<f64> = (0..n).map(|_| rng.below(9) as f64).collect();
+    let x = Array2::from_shape_fn((n, 2), |(i, j)| if j == 0 { codes[i] } else { (i % 7) as f64 });
+    let y = Array2::from_shape_fn((n, 1), |(i, _)| codes[i] % 3.0);
+    let categories: Vec<String> = (0..9).map(|i| format!("c{i}")).collect();
+    let mut data = EncodedData::new(x, y).unwrap();
+    data.features = vec![Feature::categorical("group", categories), Feature::numeric("size")];
+    data
+}
+
+#[test]
+fn multi_output_trees_learn_a_multi_class_problem() {
+    let (train, test) = (three_classes(3000, 1), three_classes(1000, 2));
+    let per_class = GradientBoostingSpec::new().build().unwrap().fit(&train).unwrap();
+    let multi = GradientBoostingSpec::new().multi_output_trees(true).build().unwrap().fit(&train).unwrap();
+
+    // One tree per round instead of one per class per round; the
+    // scores and rounds are the same.
+    assert_eq!((multi.n_scores(), multi.n_rounds()), (3, 100));
+    assert_eq!(multi.trees().count(), 100);
+    assert_eq!(per_class.trees().count(), 300);
+    // Each multi-output leaf holds a value for every class.
+    assert_eq!(multi.trees().next().unwrap().predict_row(&[0.5; 5]).len(), 3);
+
+    // The shared splits serve all three classes: the accuracy is
+    // comparable to the per-class trees at the same rounds.
+    let (per_class_accuracy, multi_accuracy) = (per_class.score(&test).unwrap(), multi.score(&test).unwrap());
+    assert!(multi_accuracy > 0.9, "multi-output accuracy {multi_accuracy}");
+    assert!(per_class_accuracy - multi_accuracy < 0.05, "per-class {per_class_accuracy}, multi {multi_accuracy}");
+
+    // Probabilities are a distribution over the three classes.
+    let probabilities = multi.predict_proba(&test).unwrap();
+    assert_eq!(probabilities.dim(), (1000, 3));
+    assert!(probabilities.rows().into_iter().all(|row| (row.sum() - 1.0).abs() < 1e-9));
+}
+
+#[test]
+fn multi_output_trees_learn_several_targets() {
+    let (train, test) = (colour_and_size(3000, 1), colour_and_size(1000, 2));
+    let spec = GradientBoostingSpec::new().n_rounds(40).multi_output_trees(true).build().unwrap();
+    let model = spec.fit(&train).unwrap();
+    check_colour_and_size(&model, &test);
+    // Three scores for the colour, one for the yes/no size; one tree
+    // per target per round.
+    assert_eq!(model.n_scores(), 4);
+    assert_eq!((model.n_rounds(), model.trees().count()), (40, 80));
+}
+
+#[test]
+fn multi_output_regression_keeps_one_tree_per_target() {
+    // Two targets that depend on different features, in different units.
+    let two_targets = |n, seed| {
+        let x = features(n, seed);
+        let y = Array2::from_shape_fn((n, 2), |(i, target)| match target {
+            0 => 10.0 * x[[i, 0]] + (6.0 * x[[i, 1]]).sin(),
+            _ => 1e6 * (x[[i, 2]] - 0.5).abs(),
+        });
+        EncodedData::new(x, y).unwrap()
+    };
+    let (train, test) = (two_targets(3000, 1), two_targets(1000, 2));
+    let model = GradientBoostingSpec::regressor().multi_output_trees(true).build().unwrap().fit(&train).unwrap();
+
+    assert_eq!((model.n_scores(), model.n_rounds(), model.trees().count()), (2, 100, 200));
+    let predictions = model.predict(&test).unwrap();
+    for target in 0..2 {
+        let (truth, predicted) = (test.y.column(target).to_vec(), predictions.column(target).to_vec());
+        let r2 = r2_score(&truth, &predicted);
+        assert!(r2 > 0.95, "target {target}: r2 {r2}");
+    }
+}
+
+#[test]
+fn multi_output_off_is_the_default_fit() {
+    let data = three_classes(1000, 1);
+    let fit = |spec: GradientBoostingSpec| spec.n_rounds(20).build().unwrap().fit(&data).unwrap();
+    let default = fit(GradientBoostingSpec::new());
+    let explicit = fit(GradientBoostingSpec::new().multi_output_trees(false));
+
+    // A spec saved before the setting existed loads with it off.
+    let mut saved = serde_json::to_value(GradientBoostingSpec::new()).unwrap();
+    saved.as_object_mut().unwrap().remove("multi_output_trees");
+    let old: GradientBoostingSpec = serde_json::from_value(saved).unwrap();
+    assert!(!old.multi_output_trees);
+    let from_old = fit(old);
+
+    // The same fitted model, byte for byte — and no trace of the
+    // multi-output layout in the saved form.
+    assert_eq!(default, explicit);
+    assert_eq!(default, from_old);
+    let saved_model = serde_json::to_string(&default).unwrap();
+    assert_eq!(saved_model, serde_json::to_string(&explicit).unwrap());
+    assert!(!saved_model.contains("trees_by_target"));
+}
+
+#[test]
+fn multi_output_trees_is_reachable_by_name() {
+    let mut spec = GradientBoostingSpec::new().build().unwrap();
+    assert!(!spec.spec().multi_output_trees);
+    spec.set_param("multi_output_trees", &ParamValue::Bool(true)).unwrap();
+    assert!(spec.spec().multi_output_trees);
+    assert!(spec.set_param("multi_output_trees", &ParamValue::Int(1)).is_err());
+}
+
+#[test]
+fn multi_output_fit_is_the_same_on_any_core_count() {
+    // Big enough for the tree builder to spread work over the cores;
+    // the saved model must not depend on how the work was divided.
+    let data = three_classes(120_000, 1);
+    let spec = GradientBoostingSpec::new().n_rounds(3).multi_output_trees(true).build().unwrap();
+    let saved = |threads: usize| {
+        let fitted =
+            rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap().install(|| spec.fit(&data).unwrap());
+        serde_json::to_string(&fitted).unwrap()
+    };
+    assert_eq!(saved(1), saved(4));
+}
+
+#[test]
+fn multi_output_model_survives_save_and_load() {
+    let data = three_classes(1000, 1);
+    let model = GradientBoostingSpec::new().n_rounds(20).multi_output_trees(true).build().unwrap().fit(&data).unwrap();
+
+    let saved = serde_json::to_string(&model).unwrap();
+    assert!(saved.contains("trees_by_target"));
+    let loaded: FittedGradientBoosting = serde_json::from_str(&saved).unwrap();
+    assert_eq!(loaded, model);
+    assert_eq!(loaded.predict(&data).unwrap(), model.predict(&data).unwrap());
+    assert_eq!(loaded.n_rounds(), model.n_rounds());
+}
+
+#[test]
+#[should_panic(expected = "multi_output_trees")]
+fn tree_panics_for_a_multi_output_model() {
+    let data = three_classes(500, 1);
+    let model = GradientBoostingSpec::new().n_rounds(5).multi_output_trees(true).build().unwrap().fit(&data).unwrap();
+    // There is no tree for one score: the leaves hold them all.
+    let _ = model.tree(0, 0);
+}
+
+#[test]
+fn early_stopping_and_class_weights_work_with_multi_output_trees() {
+    let (train, test) = (three_classes(3000, 1), three_classes(1000, 2));
+    let spec = GradientBoostingSpec::new()
+        .n_rounds(300)
+        .early_stopping_rounds(Some(5))
+        .class_weight(ClassWeight::Balanced)
+        .multi_output_trees(true)
+        .build()
+        .unwrap();
+    let model = spec.fit(&train).unwrap();
+
+    // It stopped early and kept the best round's model, in the
+    // multi-output layout.
+    assert!(model.n_rounds() < 300, "ran {} rounds", model.n_rounds());
+    assert_eq!(model.trees().count(), model.n_rounds());
+    assert!(model.validation_losses().iter().all(|loss| loss.is_finite() && *loss >= 0.0));
+    assert!(model.score(&test).unwrap() > 0.9);
+}
+
+#[test]
+fn multi_output_trees_split_on_categories() {
+    let (train, test) = (categorical_three_classes(2700, 1), categorical_three_classes(900, 2));
+    let model = GradientBoostingSpec::new().multi_output_trees(true).build().unwrap().fit(&train).unwrap();
+    assert!(model.score(&test).unwrap() > 0.95, "accuracy {}", model.score(&test).unwrap());
+
+    // The trees split on sets of categories: the first tree's root
+    // is a categorical split whose left set is one class's codes.
+    let first = model.trees().next().unwrap();
+    match first.node(0) {
+        Node::CategorySplit { feature, categories, .. } => {
+            assert_eq!(feature, 0);
+            let one_class: [&[u32]; 3] = [&[0, 3, 6], &[1, 4, 7], &[2, 5, 8]];
+            let rest: [&[u32]; 3] = [&[1, 2, 4, 5, 7, 8], &[0, 2, 3, 5, 6, 8], &[0, 1, 3, 4, 6, 7]];
+            assert!(
+                one_class.contains(&categories) || rest.contains(&categories),
+                "left set {categories:?} is not one class against the rest"
+            );
+        }
+        other => panic!("expected a categorical split at the root, got {other:?}"),
+    }
+}

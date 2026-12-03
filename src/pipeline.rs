@@ -71,13 +71,18 @@ impl Pipeline {
         let features = steps.output_columns(&data.input_features())?;
 
         // A model that learns from missing values gets them as they are;
-        // for any other, a value still missing here is an error.
-        let into_matrix = if self.model.accepts_missing_boxed() {
-            EncodedData::from_table_with_missing
-        } else {
-            EncodedData::from_table
-        };
-        let encoded = into_matrix(&encoded_table, features.clone(), data.y_matrix()?, data.weights())?;
+        // for any other, a value still missing here is an error. A model
+        // that splits on categories natively gets categorical columns
+        // as codes; for any other they are an error that says to encode.
+        let for_missing = if self.model.accepts_missing_boxed() { Some(f64::NAN) } else { None };
+        let encoded = EncodedData::from_table_allowing(
+            &encoded_table,
+            features.clone(),
+            data.y_matrix()?,
+            data.weights(),
+            for_missing,
+            self.model.accepts_categorical_boxed(),
+        )?;
         let model = self.model.fit_boxed(&encoded)?;
         Ok(FittedPipeline { steps: steps.steps, model, schema: input.schema, features })
     }
@@ -204,9 +209,15 @@ impl FittedPipeline {
             encoded_table = step.transform(&encoded_table)?;
         }
         let no_targets = Array2::zeros((table.num_rows(), 0));
-        let into_matrix =
-            if self.model.accepts_missing() { EncodedData::from_table_with_missing } else { EncodedData::from_table };
-        into_matrix(&encoded_table, self.features.clone(), no_targets, None)
+        let for_missing = if self.model.accepts_missing() { Some(f64::NAN) } else { None };
+        EncodedData::from_table_allowing(
+            &encoded_table,
+            self.features.clone(),
+            no_targets,
+            None,
+            for_missing,
+            self.model.accepts_categorical(),
+        )
     }
 
     /// Like `encode`, with the targets and weights the spec names.

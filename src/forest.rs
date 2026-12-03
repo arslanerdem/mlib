@@ -111,6 +111,17 @@ pub struct RandomForestSpec {
     /// Default `ClassWeight::None` (all the same).
     #[serde(default)]
     pub class_weight: ClassWeight,
+    /// The most categories a categorical feature may have for the
+    /// trees to split on it natively. A feature with more is refused
+    /// at fit time — encode it instead. Must be between 2 and 256.
+    /// Default 256 (the bin limit).
+    #[serde(default = "max_categories_default")]
+    pub max_categories: usize,
+}
+
+/// What a spec saved before `max_categories` existed should load with.
+fn max_categories_default() -> usize {
+    tree::MAX_BINS
 }
 
 impl Default for RandomForestSpec {
@@ -125,6 +136,7 @@ impl Default for RandomForestSpec {
             bootstrap: true,
             seed: 0,
             class_weight: ClassWeight::None,
+            max_categories: max_categories_default(),
         }
     }
 }
@@ -225,6 +237,25 @@ impl RandomForestSpec {
         self
     }
 
+    /// The most categories a categorical feature may have for the
+    /// trees to split on it natively. A feature with more is refused
+    /// at fit time — encode it instead (`TargetOrderedEncoder` is
+    /// built for many categories). Must be between 2 and 256.
+    ///
+    /// ```
+    /// use mlib::prelude::*;
+    ///
+    /// let spec = RandomForestSpec::default().max_categories(64).build()?;
+    /// assert_eq!(spec.spec().max_categories, 64);
+    /// assert!(RandomForestSpec::default().max_categories(1).build().is_err());
+    /// assert!(RandomForestSpec::default().max_categories(257).build().is_err());
+    /// # Ok::<(), Error>(())
+    /// ```
+    pub fn max_categories(mut self, n: usize) -> RandomForestSpec {
+        self.max_categories = n;
+        self
+    }
+
     /// Validate the hyper-parameters. Only a validated spec can be fitted.
     pub fn build(&self) -> Result<ValidRandomForestSpec> {
         let invalid = |message: &str| Err(Error::InvalidSpec(message.to_string()));
@@ -242,6 +273,9 @@ impl RandomForestSpec {
             if !(fraction > 0.0 && fraction <= 1.0) {
                 return invalid("max_features fraction must be in (0, 1]");
             }
+        }
+        if !(2..=tree::MAX_BINS).contains(&self.max_categories) {
+            return invalid("max_categories must be between 2 and 256");
         }
         Ok(ValidRandomForestSpec { spec: self.clone() })
     }
@@ -286,6 +320,7 @@ impl Estimator for ValidRandomForestSpec {
     fn fit(&self, data: &EncodedData) -> Result<FittedRandomForest> {
         let spec = &self.spec;
         tree::check_training_data(data, true)?;
+        let categorical = tree::categorical_counts(data, spec.max_categories)?;
         let weights = classes::row_weights(&spec.class_weight, data)?;
 
         let (targets, classes, classes_per_target) = match spec.task {
@@ -296,7 +331,7 @@ impl Estimator for ValidRandomForestSpec {
             Task::Regression => (Targets::values(&data.y), Vec::new(), Vec::new()),
         };
 
-        let binned = BinnedFeatures::new(&data.x);
+        let binned = BinnedFeatures::with_categorical(&data.x, &categorical);
         let params = TreeParams {
             max_depth: spec.max_depth,
             min_samples_leaf: spec.min_samples_leaf,
@@ -309,6 +344,7 @@ impl Estimator for ValidRandomForestSpec {
             few_bins: FEW_BINS,
             one_pass_samples: ONE_PASS_SAMPLES,
             one_pass_threads: ONE_PASS_THREADS,
+            categorical_features: categorical.iter().map(Option::is_some).collect(),
             parallel: false,
         };
 
@@ -340,9 +376,14 @@ impl Estimator for ValidRandomForestSpec {
         true
     }
 
-    /// Parameters: `n_trees`, `min_samples_leaf`, `seed` (Int);
-    /// `max_depth` (Int, or Text "none" for unlimited); `bootstrap` (Bool);
-    /// `skip_constant_features` (Bool);
+    /// Trees split on sets of categories natively.
+    fn accepts_categorical(&self) -> bool {
+        true
+    }
+
+    /// Parameters: `n_trees`, `min_samples_leaf`, `seed`,
+    /// `max_categories` (Int); `max_depth` (Int, or Text "none" for
+    /// unlimited); `bootstrap` (Bool); `skip_constant_features` (Bool);
     /// `max_features` (Text "all" / "sqrt" / "log2", or a Float fraction);
     /// `class_weight` (Text "none" / "balanced").
     fn set_param(&mut self, name: &str, value: &ParamValue) -> Result<()> {
@@ -380,6 +421,7 @@ impl Estimator for ValidRandomForestSpec {
                 }
             }
             "class_weight" => spec.class_weight = ClassWeight::from_param(value)?,
+            "max_categories" => spec.max_categories = as_count()?,
             _ => return Err(Error::InvalidSpec(format!("unknown parameter: {name}"))),
         }
         *self = spec.build()?;
@@ -539,6 +581,10 @@ impl Predictor for FittedRandomForest {
     }
 
     fn accepts_missing(&self) -> bool {
+        true
+    }
+
+    fn accepts_categorical(&self) -> bool {
         true
     }
 

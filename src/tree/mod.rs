@@ -5,7 +5,7 @@ mod binning;
 mod grow;
 mod histogram;
 
-pub(crate) use binning::BinnedFeatures;
+pub(crate) use binning::{BinnedFeatures, MAX_BINS};
 pub(crate) use grow::{grow_tree, TreeParams, FEW_BINS, ONE_PASS_SAMPLES, ONE_PASS_THREADS, WIDE_FEATURES};
 pub(crate) use histogram::Targets;
 
@@ -70,6 +70,20 @@ pub struct Tree {
     pub(crate) leaf_values: Vec<f64>,
     /// How many numbers one leaf predicts.
     pub(crate) n_outputs: usize,
+    /// The category sets of the tree's categorical splits: one sorted
+    /// list of codes per set — the codes that go left. A categorical
+    /// node's `threshold` holds its set's index here. Empty for a
+    /// tree without categorical splits, and left out of the saved
+    /// form then, so a numeric tree is saved exactly as before.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub(crate) category_sets: Vec<Vec<u32>>,
+    /// `category_sets` as bit masks, for the prediction walk. Not
+    /// saved: derived from the sets when a tree is built or loaded.
+    #[serde(skip_serializing)]
+    category_masks: Vec<[u64; 4]>,
+    /// Whether any split is on a set of categories. Not saved.
+    #[serde(skip_serializing)]
+    has_categorical_splits: bool,
     /// Whether any split sends missing values left. Most trees have no
     /// such split, and predicting with them can then skip the question.
     /// Not saved: it is read off the nodes when a model is loaded.
@@ -93,11 +107,15 @@ struct SavedTree {
     nodes: Vec<TreeNode>,
     leaf_values: Vec<f64>,
     n_outputs: usize,
+    /// The category sets of the categorical splits. Absent in a file
+    /// saved before categorical splits existed: a purely numeric tree.
+    #[serde(default)]
+    category_sets: Vec<Vec<u32>>,
 }
 
 impl From<SavedTree> for Tree {
     fn from(saved: SavedTree) -> Tree {
-        Tree::new(saved.nodes, saved.leaf_values, saved.n_outputs)
+        Tree::new(saved.nodes, saved.leaf_values, saved.n_outputs, saved.category_sets)
     }
 }
 
@@ -125,6 +143,7 @@ impl From<SavedTree> for Tree {
 /// # Ok::<(), Error>(())
 /// ```
 #[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
 pub enum Node<'a> {
     /// Rows whose `feature` value is at most `threshold` continue at node
     /// `left`; the rest continue at node `right`. A row whose value is
@@ -138,6 +157,23 @@ pub enum Node<'a> {
         /// The node for rows at or below the threshold.
         left: usize,
         /// The node for rows above it.
+        right: usize,
+    },
+    /// Rows whose `feature` value is one of `categories` — category
+    /// codes, in increasing order — continue at node `left`; the rest
+    /// continue at node `right`. A row whose value is missing goes
+    /// right, unless [`Tree::missing_goes_left`] says otherwise for
+    /// this node. The names behind the codes are in the fitted
+    /// model's features (see
+    /// [`FeatureKind::Categorical`](crate::FeatureKind::Categorical)).
+    CategorySplit {
+        /// Which feature is looked at, by its position among the model's features.
+        feature: usize,
+        /// The category codes that go left, in increasing order.
+        categories: &'a [u32],
+        /// The node for rows in one of the categories.
+        left: usize,
+        /// The node for rows in any other category.
         right: usize,
     },
     /// The end of a path: class probabilities (classification) or the
@@ -154,6 +190,13 @@ const LEAF: u32 = u32::MAX;
 /// The bit of `TreeNode::feature` that says "missing values go left".
 const MISSING_LEFT: u32 = 1 << 31;
 
+/// The bit of `TreeNode::feature` that says "this split is on a set of
+/// categories" (see `Tree::category_sets`).
+const CATEGORICAL: u32 = 1 << 30;
+
+/// The bits of `TreeNode::feature` that hold the feature index.
+const FEATURE_INDEX: u32 = !(MISSING_LEFT | CATEGORICAL);
+
 /// How a node is stored. Kept small (16 bytes) because prediction speed
 /// depends on how many nodes fit in the CPU cache; [`Node`] is the
 /// readable form, and [`SavedNode`] the form written to a file.
@@ -161,9 +204,14 @@ const MISSING_LEFT: u32 = 1 << 31;
 #[serde(from = "SavedNode", into = "SavedNode")]
 pub(crate) struct TreeNode {
     /// Rows with `value <= threshold` go left, the rest go right.
+    /// For a categorical split there is no threshold to compare with,
+    /// so this holds the index of the node's category set in
+    /// `Tree::category_sets`, as an exact whole number — a pun, kept
+    /// so that every numeric tree's nodes stay what they were.
     threshold: f64,
-    /// Feature index to split on, or `LEAF`. A split node's highest bit
-    /// is `MISSING_LEFT`: there was no room for it anywhere else.
+    /// Feature index to split on, or `LEAF`. A split node's highest
+    /// bits are `MISSING_LEFT` and `CATEGORICAL`: there was no room
+    /// for them anywhere else.
     feature: u32,
     /// Split node: the index of the left child. The right child is always
     /// the node after it.
@@ -219,8 +267,26 @@ impl TreeNode {
         TreeNode { threshold, feature: feature as u32 | flag, left_or_leaf: left as u32 }
     }
 
+    /// A split on the categories of `feature` whose codes are in
+    /// `Tree::category_sets[set_index]`; children are nodes `left`
+    /// and `left + 1`.
+    pub(crate) fn category_split(feature: usize, set_index: usize, left: usize, missing_left: bool) -> TreeNode {
+        let flag = CATEGORICAL | if missing_left { MISSING_LEFT } else { 0 };
+        TreeNode { threshold: set_index as f64, feature: feature as u32 | flag, left_or_leaf: left as u32 }
+    }
+
     pub(crate) fn is_leaf(&self) -> bool {
         self.feature == LEAF
+    }
+
+    /// Whether this node splits on a set of categories.
+    fn is_categorical(&self) -> bool {
+        !self.is_leaf() && self.feature & CATEGORICAL != 0
+    }
+
+    /// The feature this node splits on.
+    fn feature_index(&self) -> usize {
+        (self.feature & FEATURE_INDEX) as usize
     }
 
     /// Whether a split node sends rows with a missing value left.
@@ -231,7 +297,7 @@ impl TreeNode {
     /// The index of the child a row of features moves to.
     #[inline]
     fn child_for(&self, row: &[f64]) -> usize {
-        let value = row[(self.feature & !MISSING_LEFT) as usize];
+        let value = row[self.feature_index()];
         // A missing value (NaN) is not `<=` anything, so by itself it goes right.
         let goes_left = (value <= self.threshold) | (value.is_nan() & (self.feature & MISSING_LEFT != 0));
         self.left_or_leaf as usize + if goes_left { 0 } else { 1 }
@@ -241,7 +307,7 @@ impl TreeNode {
     /// a missing value goes right by itself, and there is nothing to look up.
     #[inline]
     fn child_for_missing_right(&self, row: &[f64]) -> usize {
-        let goes_left = row[self.feature as usize] <= self.threshold;
+        let goes_left = row[self.feature_index()] <= self.threshold;
         self.left_or_leaf as usize + if goes_left { 0 } else { 1 }
     }
 
@@ -252,7 +318,7 @@ impl TreeNode {
     #[inline]
     unsafe fn child_for_unchecked(&self, row: &[f64]) -> usize {
         // SAFETY: the caller guarantees the feature index is in range.
-        let value = unsafe { *row.get_unchecked((self.feature & !MISSING_LEFT) as usize) };
+        let value = unsafe { *row.get_unchecked(self.feature_index()) };
         let goes_left = (value <= self.threshold) | (value.is_nan() & (self.feature & MISSING_LEFT != 0));
         self.left_or_leaf as usize + if goes_left { 0 } else { 1 }
     }
@@ -264,7 +330,7 @@ impl TreeNode {
     #[inline]
     unsafe fn child_for_missing_right_unchecked(&self, row: &[f64]) -> usize {
         // SAFETY: the caller guarantees the feature index is in range.
-        let goes_left = unsafe { *row.get_unchecked(self.feature as usize) } <= self.threshold;
+        let goes_left = unsafe { *row.get_unchecked(self.feature_index()) } <= self.threshold;
         self.left_or_leaf as usize + if goes_left { 0 } else { 1 }
     }
 }
@@ -277,9 +343,36 @@ const ROWS_IN_STEP: usize = 8;
 const TREES_IN_CHUNK: usize = 10;
 
 impl Tree {
-    /// A tree from its nodes and its leaves' predictions.
-    pub(crate) fn new(nodes: Vec<TreeNode>, leaf_values: Vec<f64>, n_outputs: usize) -> Tree {
+    /// A tree from its nodes, its leaves' predictions, and the
+    /// category sets its categorical splits refer to.
+    pub(crate) fn new(
+        nodes: Vec<TreeNode>,
+        leaf_values: Vec<f64>,
+        n_outputs: usize,
+        mut category_sets: Vec<Vec<u32>>,
+    ) -> Tree {
+        // Sets are stored sorted, without repeats — the shape the
+        // checked walk's binary search and the masks both expect. A
+        // tree this library grew already has them so; a hand-edited
+        // saved file might not.
+        for set in &mut category_sets {
+            set.sort_unstable();
+            set.dedup();
+        }
+        let category_masks: Vec<[u64; 4]> = category_sets
+            .iter()
+            .map(|set| {
+                let mut mask = [0u64; 4];
+                for &code in set {
+                    if code < 256 {
+                        mask[code as usize / 64] |= 1 << (code % 64);
+                    }
+                }
+                mask
+            })
+            .collect();
         let sends_missing_left = nodes.iter().any(TreeNode::missing_goes_left);
+        let has_categorical_splits = nodes.iter().any(TreeNode::is_categorical);
         // Read off the nodes once, so prediction can skip its bounds
         // checks when the tree is well formed (see `add_predictions`).
         let mut structure_is_valid = !nodes.is_empty();
@@ -291,10 +384,29 @@ impl Tree {
                 structure_is_valid &= end.is_some_and(|end| end <= leaf_values.len());
             } else {
                 structure_is_valid &= node.left_or_leaf as usize + 1 < nodes.len();
-                max_feature = max_feature.max((node.feature & !MISSING_LEFT) as usize);
+                max_feature = max_feature.max(node.feature_index());
+                if node.is_categorical() {
+                    // The set index (in `threshold`) must name a set,
+                    // and every code in it must be a code.
+                    let set = node.threshold;
+                    let set_ok = set >= 0.0
+                        && set == set.trunc()
+                        && category_sets.get(set as usize).is_some_and(|codes| codes.iter().all(|&code| code < 256));
+                    structure_is_valid &= set_ok;
+                }
             }
         }
-        Tree { nodes, leaf_values, n_outputs, sends_missing_left, structure_is_valid, max_feature }
+        Tree {
+            nodes,
+            leaf_values,
+            n_outputs,
+            category_sets,
+            category_masks,
+            has_categorical_splits,
+            sends_missing_left,
+            structure_is_valid,
+            max_feature,
+        }
     }
 
     /// How many nodes the tree has, splits and leaves together.
@@ -314,8 +426,11 @@ impl Tree {
         let mut to_visit = vec![(0, 0)];
         while let Some((index, depth)) = to_visit.pop() {
             deepest = deepest.max(depth);
-            if let Node::Split { left, right, .. } = self.node(index) {
-                to_visit.extend([(left, depth + 1), (right, depth + 1)]);
+            match self.node(index) {
+                Node::Split { left, right, .. } | Node::CategorySplit { left, right, .. } => {
+                    to_visit.extend([(left, depth + 1), (right, depth + 1)]);
+                }
+                Node::Leaf { .. } => {}
             }
         }
         deepest
@@ -329,8 +444,15 @@ impl Tree {
             return Node::Leaf { prediction: self.leaf_prediction(node) };
         }
         let left = node.left_or_leaf as usize;
-        let feature = (node.feature & !MISSING_LEFT) as usize;
-        Node::Split { feature, threshold: node.threshold, left, right: left + 1 }
+        if node.is_categorical() {
+            return Node::CategorySplit {
+                feature: node.feature_index(),
+                categories: &self.category_sets[node.threshold as usize],
+                left,
+                right: left + 1,
+            };
+        }
+        Node::Split { feature: node.feature_index(), threshold: node.threshold, left, right: left + 1 }
     }
 
     /// Whether node number `index` sends a row left when its value for
@@ -372,9 +494,63 @@ impl Tree {
     pub fn predict_row(&self, row: &[f64]) -> &[f64] {
         let mut node = &self.nodes[0];
         while !node.is_leaf() {
-            node = &self.nodes[node.child_for(row)];
+            node = &self.nodes[self.child_for_checked(node, row)];
         }
         self.leaf_prediction(node)
+    }
+
+    /// The child a row moves to, with every lookup checked: what
+    /// `predict_row` uses, since it takes an arbitrary caller slice.
+    fn child_for_checked(&self, node: &TreeNode, row: &[f64]) -> usize {
+        if node.is_categorical() {
+            self.child_for_categorical::<false, true>(node, row)
+        } else {
+            node.child_for(row)
+        }
+    }
+
+    /// The child a row moves to at a categorical split: left when
+    /// the row's code is in the node's category set, or when its
+    /// value is missing and the node sends missing values left.
+    ///
+    /// With `UNCHECKED`, the row and mask lookups skip their bounds
+    /// checks; the caller must then guarantee the tree is well
+    /// formed (see `add_predictions`) and the row holds the node's
+    /// feature. Without it, membership is a binary search over the
+    /// stored codes, safe for any set index a hand-edited saved
+    /// file holds. With `MISSING_LEFT` false no split in the tree
+    /// sends missing values left, so a missing value goes right
+    /// without the node's flag being read.
+    #[inline]
+    fn child_for_categorical<const UNCHECKED: bool, const MISSING_LEFT: bool>(
+        &self,
+        node: &TreeNode,
+        row: &[f64],
+    ) -> usize {
+        let value = if UNCHECKED {
+            // SAFETY: guaranteed by the caller (see above).
+            unsafe { *row.get_unchecked(node.feature_index()) }
+        } else {
+            row[node.feature_index()]
+        };
+        // A code is a whole number in [0, 256); anything else that is
+        // not missing — a hand-built row with a stray value — goes right.
+        let is_code = (0.0..256.0).contains(&value) && value == value.trunc();
+        let goes_left = if value.is_nan() {
+            MISSING_LEFT && node.missing_goes_left()
+        } else if UNCHECKED {
+            // SAFETY: guaranteed by the caller — `Tree::new` checked
+            // that the set index (in `threshold`) names a set.
+            let mask = unsafe { self.category_masks.get_unchecked(node.threshold as usize) };
+            is_code && mask[value as usize / 64] >> (value as usize % 64) & 1 == 1
+        } else {
+            is_code
+                && self
+                    .category_sets
+                    .get(node.threshold as usize)
+                    .is_some_and(|codes| codes.binary_search(&(value as u32)).is_ok())
+        };
+        node.left_or_leaf as usize + if goes_left { 0 } else { 1 }
     }
 
     /// Add this tree's prediction for every row to `totals`.
@@ -394,22 +570,28 @@ impl Tree {
         // and every feature it reads is then known to be in range.
         // Anything else takes the checked walk, exactly as before.
         let unchecked = self.structure_is_valid && self.max_feature < n_features;
-        match (self.sends_missing_left, unchecked) {
-            (true, true) => self.walk::<true, true>(rows, n_features, totals),
-            (true, false) => self.walk::<false, true>(rows, n_features, totals),
-            (false, true) => self.walk::<true, false>(rows, n_features, totals),
-            (false, false) => self.walk::<false, false>(rows, n_features, totals),
+        match (self.has_categorical_splits, self.sends_missing_left, unchecked) {
+            (true, true, true) => self.walk::<true, true, true>(rows, n_features, totals),
+            (true, true, false) => self.walk::<false, true, true>(rows, n_features, totals),
+            (true, false, true) => self.walk::<true, false, true>(rows, n_features, totals),
+            (true, false, false) => self.walk::<false, false, true>(rows, n_features, totals),
+            (false, true, true) => self.walk::<true, true, false>(rows, n_features, totals),
+            (false, true, false) => self.walk::<false, true, false>(rows, n_features, totals),
+            (false, false, true) => self.walk::<true, false, false>(rows, n_features, totals),
+            (false, false, false) => self.walk::<false, false, false>(rows, n_features, totals),
         }
     }
 
-    /// `add_predictions`, with the two choices that shape the hot loop
+    /// `add_predictions`, with the choices that shape the hot loop
     /// fixed at compile time, so each combination gets its own copy of
     /// the loop. With `UNCHECKED`, the node and feature lookups skip
     /// their bounds checks; the caller must then guarantee the tree
     /// is well formed and the rows hold every feature it splits on
-    /// (see `add_predictions`).
+    /// (see `add_predictions`). With `CATEGORICAL`, a split on a set
+    /// of categories tests the row's code against the set; without
+    /// it, the loop is the plain numeric one, with no new branch.
     #[inline(always)]
-    fn walk<const UNCHECKED: bool, const MISSING_LEFT: bool>(
+    fn walk<const UNCHECKED: bool, const MISSING_LEFT: bool, const CATEGORICAL: bool>(
         &self,
         rows: &[f64],
         n_features: usize,
@@ -431,7 +613,9 @@ impl Tree {
                         &self.nodes[*position]
                     };
                     if !node.is_leaf() {
-                        *position = if MISSING_LEFT {
+                        *position = if CATEGORICAL && node.is_categorical() {
+                            self.child_for_categorical::<UNCHECKED, MISSING_LEFT>(node, row)
+                        } else if MISSING_LEFT {
                             if UNCHECKED {
                                 // SAFETY: guaranteed by the caller (see above).
                                 unsafe { node.child_for_unchecked(row) }
@@ -525,6 +709,52 @@ pub(crate) fn check_training_data(data: &EncodedData, missing_allowed: bool) -> 
         }
     }
     Ok(())
+}
+
+/// Check the categorical features of training data against the
+/// spec's category limit, and report how many categories each
+/// feature has (`None` for a numeric feature) — the counts the
+/// binning and the split search need.
+///
+/// A categorical feature's values must be codes: whole numbers from
+/// 0 up to its category count, or NaN for missing. Its categories,
+/// plus one bin for missing values when there are any, must fit in
+/// the 256 bins.
+pub(crate) fn categorical_counts(data: &EncodedData, max_categories: usize) -> Result<Vec<Option<usize>>> {
+    let mut counts = Vec::with_capacity(data.num_features());
+    for (j, feature) in data.features.iter().enumerate() {
+        let Some(categories) = feature.categories() else {
+            counts.push(None);
+            continue;
+        };
+        let n_categories = categories.len();
+        if n_categories > max_categories {
+            return Err(Error::InvalidData(format!(
+                "feature '{}' has {n_categories} categories, more than max_categories ({max_categories}) — raise the limit (up to 256) or encode the column (TargetOrderedEncoder is built for many categories)",
+                feature.display_name()
+            )));
+        }
+        let column = data.x.column(j);
+        let has_missing = column.iter().any(|value| value.is_nan());
+        if n_categories + has_missing as usize > MAX_BINS {
+            return Err(Error::InvalidData(format!(
+                "feature '{}' has {n_categories} categories and missing values, which needs {} bins but at most {MAX_BINS} fit — encode the column instead (TargetOrderedEncoder is built for many categories)",
+                feature.display_name(),
+                n_categories + 1
+            )));
+        }
+        for &value in column.iter() {
+            let is_code = value.is_nan() || (value >= 0.0 && value < n_categories as f64 && value == value.trunc());
+            if !is_code {
+                return Err(Error::InvalidData(format!(
+                    "feature '{}' holds category codes, but a value is {value}, not a whole-number code below {n_categories} (or NaN for missing)",
+                    feature.display_name()
+                )));
+            }
+        }
+        counts.push(Some(n_categories));
+    }
+    Ok(counts)
 }
 
 /// A model's default score. Classification: accuracy. Regression: R²,

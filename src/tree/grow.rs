@@ -48,6 +48,9 @@ pub(crate) struct TreeParams {
     /// `ONE_PASS_THREADS` in production; tests set it to 0 or
     /// `usize::MAX` to force one way or the other.
     pub one_pass_threads: usize,
+    /// Which features hold category codes and are split on sets of
+    /// categories, one entry per feature in feature order.
+    pub categorical_features: Vec<bool>,
     /// Whether the tree may spread its own work over the cores. Turn it
     /// off when many trees are grown at the same time.
     pub parallel: bool,
@@ -70,6 +73,20 @@ impl TreeParams {
     }
 }
 
+/// The codes set in a category mask, in increasing order.
+fn mask_codes(mask: &[u64; 4]) -> Vec<u32> {
+    let mut codes = Vec::new();
+    for (word, &bits) in mask.iter().enumerate() {
+        let mut remaining = bits;
+        while remaining != 0 {
+            let bit = remaining.trailing_zeros();
+            remaining &= remaining - 1; // clears the lowest set bit
+            codes.push((word * 64) as u32 + bit);
+        }
+    }
+    codes
+}
+
 /// Grow one tree. Returns the tree and each feature's gain: the total
 /// improvement in the quality score from the splits made on it.
 pub(crate) fn grow_tree(
@@ -82,7 +99,7 @@ pub(crate) fn grow_tree(
     let mut builder = TreeBuilder::new(binned, targets, sample_weights, params, rng);
     builder.grow();
 
-    let tree = Tree::new(builder.nodes, builder.leaf_values, targets.n_channels());
+    let tree = Tree::new(builder.nodes, builder.leaf_values, targets.n_channels(), builder.category_sets);
     (tree, builder.importances)
 }
 
@@ -157,11 +174,14 @@ struct Split {
     /// Whether samples whose value for the feature is missing go left.
     missing_left: bool,
     score: f64,
+    /// For a categorical feature: the bins (category codes) that go
+    /// left, as a mask. `None` for a numeric split.
+    left_set: Option<[u64; 4]>,
 }
 
 impl Split {
     fn new(feature: usize, cut: Cut) -> Split {
-        Split { feature, bin: cut.bin, missing_left: cut.missing_left, score: cut.score }
+        Split { feature, bin: cut.bin, missing_left: cut.missing_left, score: cut.score, left_set: cut.left_set }
     }
 }
 
@@ -169,6 +189,14 @@ struct TreeBuilder<'a> {
     binned: &'a BinnedFeatures,
     targets: &'a Targets,
     params: &'a TreeParams,
+    /// The channels whose means order a categorical feature's bins
+    /// for the split search, tried in this order. One channel's
+    /// order is exact for a single regression target (channel 0)
+    /// and for two classes (channel 1 — the channels are
+    /// complements, so either order finds the same cuts). With
+    /// several channels every channel gets an ordering and the
+    /// best cut over all of them wins (one-vs-rest).
+    order_channels: Vec<usize>,
     rng: Rng,
     /// The rows in this tree's sample, in row order within every node.
     samples: Vec<Sample>,
@@ -176,6 +204,9 @@ struct TreeBuilder<'a> {
     scratch: Vec<Sample>,
     nodes: Vec<TreeNode>,
     leaf_values: Vec<f64>,
+    /// The category sets of the categorical splits made so far, in
+    /// the order their nodes were built.
+    category_sets: Vec<Vec<u32>>,
     importances: Vec<f64>,
     histogram: Histogram,
     /// Emptied histogram sets waiting to be reused, so that large nodes
@@ -218,17 +249,27 @@ impl<'a> TreeBuilder<'a> {
         };
         let samples: Vec<Sample> = in_sample.par_iter().map(sample_of).collect();
 
+        // Two classes are complements: channel 1's order is channel
+        // 0's reversed, so one ordering finds every cut the other
+        // would. Anything else tries every channel in turn.
+        let order_channels = match targets {
+            Targets::Classes { n_classes: 2, .. } => vec![1],
+            _ => (0..targets.n_channels()).collect(),
+        };
+
         TreeBuilder {
             binned,
             targets,
             params,
+            order_channels,
             rng,
             scratch: samples.clone(),
             samples,
             nodes: Vec::new(),
             leaf_values: Vec::new(),
+            category_sets: Vec::new(),
             importances: vec![0.0; binned.n_features()],
-            histogram: Histogram::new(targets.n_channels()),
+            histogram: targets.histogram(),
             spare_histograms: Vec::new(),
             feature_order: params.features.clone(),
         }
@@ -271,8 +312,17 @@ impl<'a> TreeBuilder<'a> {
             let left = self.nodes.len();
             self.nodes.push(placeholder.clone());
             self.nodes.push(placeholder.clone());
-            let threshold = self.binned.threshold(split.feature, split.bin);
-            self.nodes[node.index] = TreeNode::split(split.feature, threshold, left, split.missing_left);
+            self.nodes[node.index] = match split.left_set {
+                Some(mask) => {
+                    let set_index = self.category_sets.len();
+                    self.category_sets.push(mask_codes(&mask));
+                    TreeNode::category_split(split.feature, set_index, left, split.missing_left)
+                }
+                None => {
+                    let threshold = self.binned.threshold(split.feature, split.bin);
+                    TreeNode::split(split.feature, threshold, left, split.missing_left)
+                }
+            };
             // Add up one side; the other is what remains of the node's totals.
             let left_totals = self.targets.totals(&self.samples[node.start..middle]);
             let right_totals = node.totals.without(&left_totals);
@@ -376,8 +426,8 @@ impl<'a> TreeBuilder<'a> {
 
     /// An empty set of histograms, one per feature.
     fn empty_histograms(&mut self) -> Vec<Histogram> {
-        let n_channels = self.targets.n_channels();
-        let new = || (0..self.binned.n_features()).map(|_| Histogram::new(n_channels)).collect();
+        let targets = self.targets;
+        let new = || (0..self.binned.n_features()).map(|_| targets.histogram()).collect();
         self.spare_histograms.pop().unwrap_or_else(new)
     }
 
@@ -423,6 +473,32 @@ impl<'a> TreeBuilder<'a> {
         samples.iter().all(|sample| self.targets.same(sample, &samples[0]))
     }
 
+    /// The best cut of one feature at a node, read from its filled
+    /// histogram: the ordered search for a categorical feature, the
+    /// plain scan for a numeric one.
+    fn best_cut_for(
+        &self,
+        histogram: &Histogram,
+        feature: usize,
+        node: &PendingNode,
+        score_to_beat: f64,
+    ) -> Option<Cut> {
+        let (min_samples_leaf, l2) = (self.params.min_samples_leaf as f64, self.params.l2);
+        let missing_bin = self.binned.missing_bin(feature);
+        if self.params.categorical_features[feature] {
+            histogram.best_categorical_cut(
+                &node.totals,
+                min_samples_leaf,
+                score_to_beat,
+                l2,
+                missing_bin,
+                &self.order_channels,
+            )
+        } else {
+            histogram.best_cut(&node.totals, min_samples_leaf, score_to_beat, l2, missing_bin)
+        }
+    }
+
     /// The best split of a node, together with the number of features
     /// now known to be constant across its samples.
     fn best_split(&mut self, node: &mut PendingNode) -> (Option<Split>, usize) {
@@ -449,7 +525,7 @@ impl<'a> TreeBuilder<'a> {
     /// The best split over every feature, read from histograms that are
     /// already filled.
     fn best_split_from_histograms(&mut self, node: &PendingNode, histograms: &[Histogram]) -> (Option<Split>, usize) {
-        let (min_samples_leaf, l2) = (self.params.min_samples_leaf as f64, self.params.l2);
+        let l2 = self.params.l2;
         let mut best: Option<Split> = None;
         let mut score_to_beat = node.totals.score(l2) * MIN_IMPROVEMENT;
         let mut n_constant = node.n_constant;
@@ -459,9 +535,7 @@ impl<'a> TreeBuilder<'a> {
             if histogram.n_occupied_bins() == 1 {
                 self.feature_order.swap(position, n_constant);
                 n_constant += 1;
-            } else if let Some(cut) =
-                histogram.best_cut(&node.totals, min_samples_leaf, score_to_beat, l2, self.binned.missing_bin(feature))
-            {
+            } else if let Some(cut) = self.best_cut_for(histogram, feature, node, score_to_beat) {
                 // On equal scores the first feature examined wins.
                 score_to_beat = cut.score;
                 best = Some(Split::new(feature, cut));
@@ -480,19 +554,33 @@ impl<'a> TreeBuilder<'a> {
         let score_to_beat = node.totals.score(l2) * MIN_IMPROVEMENT;
 
         // `None`: the feature is constant here. Otherwise its best cut, if it has one.
+        let categorical_features = &self.params.categorical_features;
+        let order_channels = &self.order_channels;
         let examine = |histogram: &mut Histogram, feature: &usize| {
             histogram.fill(binned.bins(*feature), samples, targets);
             let varies = histogram.n_occupied_bins() > 1;
             let missing_bin = binned.missing_bin(*feature);
-            let found =
-                varies.then(|| histogram.best_cut(&node.totals, min_samples_leaf, score_to_beat, l2, missing_bin));
+            let found = varies.then(|| {
+                if categorical_features[*feature] {
+                    histogram.best_categorical_cut(
+                        &node.totals,
+                        min_samples_leaf,
+                        score_to_beat,
+                        l2,
+                        missing_bin,
+                        order_channels,
+                    )
+                } else {
+                    histogram.best_cut(&node.totals, min_samples_leaf, score_to_beat, l2, missing_bin)
+                }
+            });
             histogram.clear();
             found
         };
         let candidates = &self.feature_order[node.n_constant..];
         let examined: Vec<Option<Option<Cut>>> =
             if self.params.parallel && samples.len() * candidates.len() >= PARALLEL_WORK {
-                candidates.par_iter().map_init(|| Histogram::new(targets.n_channels()), examine).collect()
+                candidates.par_iter().map_init(|| targets.histogram(), examine).collect()
             } else {
                 candidates.iter().map(|feature| examine(&mut self.histogram, feature)).collect()
             };
@@ -529,7 +617,7 @@ impl<'a> TreeBuilder<'a> {
     ///   0..n_constant   n_constant..end    end..
     /// ```
     fn best_split_over_random_features(&mut self, node: &PendingNode) -> (Option<Split>, usize) {
-        let (min_samples_leaf, l2) = (self.params.min_samples_leaf as f64, self.params.l2);
+        let l2 = self.params.l2;
         let mut best: Option<Split> = None;
         let mut score_to_beat = node.totals.score(l2) * MIN_IMPROVEMENT;
 
@@ -558,10 +646,7 @@ impl<'a> TreeBuilder<'a> {
             } else {
                 end -= 1;
                 self.feature_order.swap(position, end);
-                let missing_bin = self.binned.missing_bin(feature);
-                if let Some(cut) =
-                    self.histogram.best_cut(&node.totals, min_samples_leaf, score_to_beat, l2, missing_bin)
-                {
+                if let Some(cut) = self.best_cut_for(&self.histogram, feature, node, score_to_beat) {
                     score_to_beat = cut.score;
                     best = Some(Split::new(feature, cut));
                 }
@@ -595,7 +680,7 @@ impl<'a> TreeBuilder<'a> {
     ///   0..n_constant   n_constant..end    end..
     /// ```
     fn best_split_over_random_features_skipping_constants(&mut self, node: &mut PendingNode) -> (Option<Split>, usize) {
-        let (min_samples_leaf, l2) = (self.params.min_samples_leaf as f64, self.params.l2);
+        let l2 = self.params.l2;
         let mut best: Option<Split> = None;
         let mut score_to_beat = node.totals.score(l2) * MIN_IMPROVEMENT;
 
@@ -647,15 +732,12 @@ impl<'a> TreeBuilder<'a> {
             end -= 1;
             self.feature_order.swap(position, end);
 
-            let missing_bin = self.binned.missing_bin(feature);
             let cut = match &node.histograms {
-                Some(histograms) => {
-                    histograms[feature].best_cut(&node.totals, min_samples_leaf, score_to_beat, l2, missing_bin)
-                }
+                Some(histograms) => self.best_cut_for(&histograms[feature], feature, node, score_to_beat),
                 None => {
                     let samples = &self.samples[node.start..node.end];
                     self.histogram.fill(self.binned.bins(feature), samples, self.targets);
-                    let cut = self.histogram.best_cut(&node.totals, min_samples_leaf, score_to_beat, l2, missing_bin);
+                    let cut = self.best_cut_for(&self.histogram, feature, node, score_to_beat);
                     self.histogram.clear();
                     cut
                 }
@@ -677,6 +759,16 @@ impl<'a> TreeBuilder<'a> {
     /// every chunk has its own two stretches of `scratch` to write to.
     fn partition(&mut self, node: &PendingNode, split: &Split) -> usize {
         let bins = self.binned.bins(split.feature);
+        if let Some(mask) = split.left_set {
+            // A categorical split: the samples whose code is in the
+            // left set go left, plus the missing ones when the split
+            // sends them there. Bins are codes for such a feature.
+            let missing_bin = self.binned.missing_bin(split.feature);
+            return self.partition_by(node, |sample| {
+                let bin = bins[sample.row as usize];
+                mask[bin as usize / 64] >> (bin % 64) & 1 == 1 || (split.missing_left && Some(bin) == missing_bin)
+            });
+        }
         let cut = split.bin;
         match self.binned.missing_bin(split.feature) {
             // Missing values sit in the last bin, above the cut; this
@@ -773,6 +865,7 @@ mod tests {
             few_bins,
             one_pass_samples,
             one_pass_threads,
+            categorical_features: vec![false; n_features],
             parallel,
         }
     }
@@ -786,7 +879,7 @@ mod tests {
         one_pass: bool,
         parallel: bool,
     ) -> (Tree, Vec<f64>) {
-        let binned = BinnedFeatures::new(x);
+        let binned = BinnedFeatures::with_categorical(x, &[]);
         let targets = if classify {
             let index_of_row: Vec<Vec<u32>> = vec![y.column(0).iter().map(|&value| (value > 0.0) as u32).collect()];
             Targets::classes(index_of_row, &[2])

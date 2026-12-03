@@ -299,6 +299,7 @@ fn a_fitted_tree_can_be_read_node_by_node() {
                 index = if row[feature] <= threshold { left } else { right };
             }
             Node::Leaf { prediction } => break prediction,
+            _ => panic!("a numeric tree has no categorical splits"),
         }
     };
     assert_eq!(by_hand, tree.predict_row(&row));

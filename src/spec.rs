@@ -204,9 +204,18 @@ impl<'a> ModelData<'a> {
             .collect())
     }
 
-    /// The input features: one per x column, in spec order.
+    /// The input features: one per x column, in spec order. A
+    /// Categorical column gives a categorical feature carrying its
+    /// category list; every other column a numeric one.
     pub fn input_features(&self) -> Vec<Feature> {
-        self.spec.x_columns.iter().map(|name| Feature::numeric(name)).collect()
+        self.spec
+            .x_columns
+            .iter()
+            .map(|name| match self.checked_column(name) {
+                Column::Categorical { categories, .. } => Feature::categorical(name, categories.clone()),
+                _ => Feature::numeric(name),
+            })
+            .collect()
     }
 
     /// Row indices split into (train, test) by ratio, in row order.
